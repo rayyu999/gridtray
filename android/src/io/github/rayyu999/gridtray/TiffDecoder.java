@@ -80,7 +80,7 @@ final class TiffDecoder {
         int bits = bps == null ? 1 : (int) bps[0];
         if (bps != null) for (int i = 0; i < Math.min(samples, bps.length); i++) if (bps[i] != bits) throw bad("暂不支持该 TIFF 图像类型");
         boolean gray = (photometric == 0 || photometric == 1) && samples == 1 && (bits == 1 || bits == 8 || bits == 16);
-        boolean rgb = photometric == 2 && bits == 8 && (samples == 3 || samples == 4);
+        boolean rgb = photometric == 2 && (bits == 8 || bits == 16) && (samples == 3 || samples == 4);
         boolean cmyk = photometric == 5 && bits == 8 && samples == 4;
         boolean palette = photometric == 3 && bits == 8 && samples == 1;
         if (!gray && !rgb && !cmyk && !palette) {
@@ -201,8 +201,13 @@ final class TiffDecoder {
                         if (photometric == 0) v = 255 - v; // WhiteIsZero
                         c = (v << 16) | (v << 8) | v;
                     } else if (rgb) {
-                        int p = rp + lx * samples;
-                        c = ((data[p] & 0xFF) << 16) | ((data[p + 1] & 0xFF) << 8) | (data[p + 2] & 0xFF);
+                        if (bits == 16) {
+                            int p = rp + lx * samples * 2 + (le ? 1 : 0); // high byte of each 16-bit sample
+                            c = ((data[p] & 0xFF) << 16) | ((data[p + 2] & 0xFF) << 8) | (data[p + 4] & 0xFF);
+                        } else {
+                            int p = rp + lx * samples;
+                            c = ((data[p] & 0xFF) << 16) | ((data[p + 1] & 0xFF) << 8) | (data[p + 2] & 0xFF);
+                        }
                     } else if (cmyk) {
                         int p = rp + lx * 4;
                         int k = 255 - (data[p + 3] & 0xFF);
@@ -318,11 +323,12 @@ final class TiffDecoder {
 
     private static void undoPredictor(byte[] row, int rows, int width, int rowBytes, int samples, int bits, boolean le) {
         if (bits == 16) {
+            int n = width * samples, strideBytes = samples * 2;
             for (int r = 0; r < rows; r++) {
                 int rp = r * rowBytes;
-                for (int i = 1; i < width; i++) {
+                for (int i = samples; i < n; i++) {
                     int p = rp + i * 2;
-                    int v = (u16(row, p, le) + u16(row, p - 2, le)) & 0xFFFF;
+                    int v = (u16(row, p, le) + u16(row, p - strideBytes, le)) & 0xFFFF;
                     row[p] = (byte) (le ? v : v >> 8);
                     row[p + 1] = (byte) (le ? v >> 8 : v);
                 }

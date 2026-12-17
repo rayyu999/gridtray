@@ -185,6 +185,43 @@ public class TiffDecoderTest {
             }
         }
 
+        // 16-bit RGB / RGBA (12-bit scanner data often lands here too), BE and LE; alpha ignored.
+        for (boolean le : new boolean[]{true, false}) for (int samples : new int[]{3, 4}) {
+            int[][] px = {{0x1234, 0x5678, 0x9ABC, 0xFFFF}, {0x00FF, 0xFF00, 0x8001, 0x7FFF}, {0xFFFF, 0x0000, 0xABCD, 0x0000}};
+            byte[] data = new byte[px.length * samples * 2];
+            for (int i = 0; i < px.length; i++) for (int c = 0; c < samples; c++) {
+                int p = (i * samples + c) * 2, v = px[i][c];
+                data[p] = (byte) (le ? v : v >> 8);
+                data[p + 1] = (byte) (le ? v >> 8 : v);
+            }
+            Tiff t = new Tiff(3, 1); t.le = le; t.bits = 16; t.samples = samples; t.photometric = 2; t.strips.add(data);
+            TiffDecoder.Image img = TiffDecoder.decode(t.build());
+            for (int i = 0; i < 3; i++) {
+                expectPixel(img, i, 0, rgb(px[i][0] >> 8, px[i][1] >> 8, px[i][2] >> 8));
+            }
+        }
+
+        // Predictor 2 on 16-bit RGB (per-sample horizontal differencing) with Deflate, LE and BE.
+        for (boolean le : new boolean[]{true, false}) {
+            int w = 4, h = 2, samples = 3;
+            int[] raw = new int[w * h * samples];
+            for (int i = 0; i < raw.length; i++) raw[i] = (i * 0x1235 + 0x00F0 * (i % 7)) & 0xFFFF;
+            byte[] diff = new byte[raw.length * 2];
+            for (int r = 0; r < h; r++) for (int i = 0; i < w * samples; i++) {
+                int idx = r * w * samples + i;
+                int v = i < samples ? raw[idx] : (raw[idx] - raw[idx - samples]) & 0xFFFF;
+                int p = (r * w * samples + i) * 2;
+                diff[p] = (byte) (le ? v : v >> 8);
+                diff[p + 1] = (byte) (le ? v >> 8 : v);
+            }
+            Tiff t = new Tiff(w, h); t.le = le; t.bits = 16; t.samples = samples; t.photometric = 2; t.predictor = 2; t.compression = 8;
+            t.strips.add(deflate(diff, false));
+            TiffDecoder.Image img = TiffDecoder.decode(t.build());
+            for (int i = 0; i < w * h; i++) {
+                expectPixel(img, i % w, i / w, rgb(raw[i * 3] >> 8, raw[i * 3 + 1] >> 8, raw[i * 3 + 2] >> 8));
+            }
+        }
+
         // 8-bit palette.
         {
             Tiff t = new Tiff(4, 1); t.photometric = 3;
