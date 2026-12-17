@@ -2,6 +2,7 @@ package io.github.rayyu999.gridtray;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
@@ -169,6 +170,223 @@ final class TiffDecoder {
             }
         }
         return new Image(outW, outH, argb);
+    }
+
+    /** Random-access byte source; used to fetch only sampled rows of a remote uncompressed TIFF. */
+    interface Source extends java.io.Closeable {
+        long length();
+        byte[] read(long off, int len) throws IOException;
+        @Override default void close() {}
+    }
+
+    /**
+     * Plan for a thumbnail of an uncompressed, strip-based remote TIFF by reading only every step-th row.
+     * sample() parses the header only; fetchRows() reads the sampled rows outside any decode lock;
+     * decode() builds the image (callers serialize it with other decodes). Returns null when the file needs a full read.
+     * shortcut: rows are fetched one range request at a time, one after another; parallelize if remote thumbnails feel slow.
+     */
+    static final class Sampled {
+        final int width, height, outW, outH, step, bits, samples, photometric, predictor, blockH, blockRows, rowBytes;
+        final boolean le;
+        final long[] offsets, counts;
+        final long length;
+        private final Source src;
+
+        private Sampled(Source src, long length, int width, int height, int outW, int outH, int step, int bits, int samples,
+                        int photometric, int predictor, boolean le, int blockH, int blockRows, int rowBytes,
+                        long[] offsets, long[] counts) {
+            this.src = src; this.length = length; this.width = width; this.height = height; this.outW = outW; this.outH = outH;
+            this.step = step; this.bits = bits; this.samples = samples; this.photometric = photometric;
+            this.predictor = predictor; this.le = le; this.blockH = blockH; this.blockRows = blockRows;
+            this.rowBytes = rowBytes; this.offsets = offsets; this.counts = counts;
+        }
+
+        byte[] fetchRows() throws IOException {
+            byte[] rows = new byte[rowBytes * outH];
+            for (int oy = 0; oy < outH; oy++) {
+                int gy = oy * step;
+                int si = gy / blockH, rowIn = gy - si * blockH;
+                int stripRows = Math.min(blockH, height - si * blockH);
+                if (si >= blockRows || rowIn >= stripRows) throw bad("TIFF 文件已损坏");
+                long off = offsets[si] + (long) rowIn * rowBytes;
+                long cnt = counts == null ? (long) stripRows * rowBytes : counts[si];
+                if (cnt < (long) (rowIn + 1) * rowBytes || off < 0 || off + rowBytes > length) throw bad("TIFF 文件已损坏");
+                byte[] row = src.read(off, rowBytes);
+                if (row == null || row.length != rowBytes) throw new IOException("读取失败");
+                System.arraycopy(row, 0, rows, oy * rowBytes, rowBytes);
+            }
+            return rows;
+        }
+
+        Image decode(byte[] rows) throws IOException {
+            byte[] synthetic = buildSynthetic(width, outH, bits, samples, photometric, predictor, le, rows, rowBytes);
+            Image full = TiffDecoder.decode(synthetic, width * outH); // step 1: rows were already sampled vertically
+            int[] small = new int[outW * outH];
+            for (int y = 0; y < outH; y++) {
+                int base = y * width, ob = y * outW;
+                for (int x = 0; x < outW; x++) small[ob + x] = full.argb[base + x * step];
+            }
+            return new Image(outW, outH, small);
+        }
+    }
+
+    static Sampled sample(Source src, int maxPixels) throws IOException {
+        long length = src.length();
+        if (length < 8) return null;
+        Cache c = new Cache(src, length);
+        byte[] first = c.slice(0, 8);
+        boolean le;
+        if (first[0] == 'I' && first[1] == 'I') le = true;
+        else if (first[0] == 'M' && first[1] == 'M') le = false;
+        else return null;
+        if (u16(first, 2, le) != 42) return null;
+        long ifd = u32(first, 4, le);
+        if (ifd < 8 || ifd + 2 > length) return null;
+        byte[] nb = c.slice(ifd, 2);
+        int n = u16(nb, 0, le);
+        if (n < 1 || n > 1000) return null;
+        byte[] entries = c.slice(ifd + 2, n * 12);
+        Map<Integer, long[]> tags = new HashMap<>();
+        for (int i = 0; i < n; i++) {
+            int p = i * 12;
+            int tag = u16(entries, p, le), type = u16(entries, p + 2, le);
+            long count = u32(entries, p + 4, le);
+            if (!wanted(tag)) continue;
+            int size = type == 3 ? 2 : type == 4 ? 4 : 0;
+            if (size == 0 || count < 1 || count > 1_000_000) return null;
+            long bytes = count * size;
+            if (bytes > 4_000_000) return null;
+            long at = bytes <= 4 ? ifd + 2 + p + 8 : u32(entries, p + 8, le);
+            byte[] raw = c.slice(at, (int) bytes);
+            long[] vals = new long[(int) count];
+            for (int j = 0; j < count; j++) {
+                vals[j] = size == 2 ? u16(raw, j * 2, le) : u32(raw, j * 4, le);
+            }
+            tags.put(tag, vals);
+        }
+        long w0 = val(tags, TAG_WIDTH, 0), h0 = val(tags, TAG_HEIGHT, 0);
+        if (w0 <= 0 || h0 <= 0 || w0 > 65535 || h0 > 65535) return null;
+        int width = (int) w0, height = (int) h0;
+        if (val(tags, TAG_COMPRESSION, 1) != 1) return null;
+        if (val(tags, TAG_FILL_ORDER, 1) != 1) return null;
+        if (val(tags, TAG_PLANAR, 1) != 1) return null;
+        if (tags.containsKey(TAG_TILE_WIDTH) || tags.containsKey(TAG_TILE_OFFSETS)) return null;
+        int predictor = (int) val(tags, TAG_PREDICTOR, 1);
+        if (predictor != 1 && predictor != 2) return null;
+        int photometric = (int) val(tags, TAG_PHOTOMETRIC, 1);
+        int samples = (int) val(tags, TAG_SAMPLES, 1);
+        long[] bps = tags.get(TAG_BITS);
+        int bits = bps == null ? 1 : (int) bps[0];
+        if (bps != null) for (int i = 0; i < Math.min(samples, bps.length); i++) if (bps[i] != bits) return null;
+        boolean gray = (photometric == 0 || photometric == 1) && samples == 1 && (bits == 8 || bits == 16);
+        boolean rgb = photometric == 2 && (bits == 8 || bits == 16) && (samples == 3 || samples == 4);
+        boolean cmyk = photometric == 5 && bits == 8 && samples == 4;
+        if (!gray && !rgb && !cmyk) return null;
+
+        int blockH = (int) Math.min(val(tags, TAG_ROWS_PER_STRIP, height), height);
+        if (blockH <= 0) blockH = height;
+        int blockRows = (height + blockH - 1) / blockH;
+        long[] offsets = tags.get(TAG_STRIP_OFFSETS);
+        if (offsets == null || offsets.length < blockRows) return null;
+        long[] counts = tags.get(TAG_STRIP_COUNTS);
+        long rowBytesL = ((long) width * samples * bits + 7) / 8;
+        if (rowBytesL > 4_000_000) return null;
+        int rowBytes = (int) rowBytesL;
+        if (counts != null && counts.length < blockRows) return null;
+
+        int step = 1, limit = Math.max(1, maxPixels);
+        while ((long) ((width + step - 1) / step) * ((height + step - 1) / step) > limit) step++;
+        int outW = (width + step - 1) / step, outH = (height + step - 1) / step;
+        if ((long) width * outH > 4_000_000) return null;
+        if ((long) rowBytes * outH > 64 * 1024 * 1024) return null;
+        return new Sampled(src, length, width, height, outW, outH, step, bits, samples, photometric, predictor,
+            le, blockH, blockRows, rowBytes, offsets, counts);
+    }
+
+    private static byte[] buildSynthetic(int width, int height, int bits, int samples, int photometric, int predictor,
+                                         boolean le, byte[] rows, int rowBytes) throws IOException {
+        int entries = 11;
+        int ifdLen = 2 + entries * 12 + 4;
+        int bitsExtra = samples > 1 ? samples * 2 : 0;
+        int dataOff = 8 + ifdLen + bitsExtra;
+        long total = dataOff + (long) rows.length;
+        if (total > Integer.MAX_VALUE) throw bad("TIFF 图像过大");
+        byte[] d = new byte[(int) total];
+        d[0] = d[1] = (byte) (le ? 'I' : 'M');
+        put16(d, 2, 42, le);
+        put32(d, 4, 8, le);
+        int p = 8;
+        put16(d, p, entries, le);
+        p += 2;
+        int extra = 8 + ifdLen;
+        // tags must be written in ascending order for strict readers; our decoder accepts any order
+        p = entry(d, p, 256, 4, 1, width, le);               // ImageWidth
+        p = entry(d, p, 257, 4, 1, height, le);              // ImageLength
+        p = entry(d, p, 258, 3, samples, samples > 1 ? extra : bits, le);
+        if (samples > 1) for (int i = 0; i < samples; i++) put16(d, extra + i * 2, bits, le);
+        p = entry(d, p, 259, 3, 1, 1, le);                   // Compression = none
+        p = entry(d, p, 262, 3, 1, photometric, le);         // Photometric
+        p = entry(d, p, 273, 4, 1, dataOff, le);             // StripOffsets
+        p = entry(d, p, 277, 3, 1, samples, le);
+        p = entry(d, p, 278, 4, 1, height, le);              // RowsPerStrip = all sampled rows
+        p = entry(d, p, 279, 4, 1, rows.length, le);         // StripByteCounts
+        p = entry(d, p, 284, 3, 1, 1, le);                   // PlanarConfiguration
+        p = entry(d, p, 317, 3, 1, predictor, le);
+        put32(d, p, 0, le);                                  // next IFD
+        System.arraycopy(rows, 0, d, dataOff, rows.length);
+        return d;
+    }
+
+    private static int entry(byte[] d, int p, int tag, int type, int count, long value, boolean le) {
+        put16(d, p, tag, le);
+        put16(d, p + 2, type, le);
+        put32(d, p + 4, count, le);
+        if (type == 3 && count == 1) put16(d, p + 8, (int) value, le);
+        else put32(d, p + 8, value, le);
+        return p + 12;
+    }
+
+    private static void put16(byte[] d, int p, int v, boolean le) {
+        if (le) { d[p] = (byte) v; d[p + 1] = (byte) (v >> 8); }
+        else { d[p] = (byte) (v >> 8); d[p + 1] = (byte) v; }
+    }
+
+    private static void put32(byte[] d, int p, long v, boolean le) {
+        if (le) { d[p] = (byte) v; d[p + 1] = (byte) (v >> 8); d[p + 2] = (byte) (v >> 16); d[p + 3] = (byte) (v >> 24); }
+        else { d[p] = (byte) (v >> 24); d[p + 1] = (byte) (v >> 16); d[p + 2] = (byte) (v >> 8); d[p + 3] = (byte) v; }
+    }
+
+    private static final class Cache {
+        final Source src;
+        final long length;
+        static final int BLOCK = 16384;
+        final Map<Long, byte[]> blocks = new LinkedHashMap<Long, byte[]>(8, 0.75f, true) {
+            @Override protected boolean removeEldestEntry(Map.Entry<Long, byte[]> e) { return size() > 32; }
+        };
+
+        Cache(Source src, long length) { this.src = src; this.length = length; }
+
+        byte[] slice(long off, int len) throws IOException {
+            if (off < 0 || len < 0 || off + len > length) throw bad("TIFF 文件已损坏");
+            byte[] out = new byte[len];
+            int done = 0;
+            while (done < len) {
+                long at = off + done;
+                long bi = at / BLOCK;
+                int in = (int) (at % BLOCK);
+                byte[] b = blocks.get(bi);
+                if (b == null) {
+                    int want = (int) Math.min(BLOCK, length - bi * BLOCK);
+                    b = src.read(bi * BLOCK, want);
+                    if (b == null || b.length != want) throw new IOException("读取失败");
+                    blocks.put(bi, b);
+                }
+                int n = Math.min(len - done, b.length - in);
+                System.arraycopy(b, in, out, done, n);
+                done += n;
+            }
+            return out;
+        }
     }
 
     private static byte[] decodeFax(byte[] d, int off, int len, int width, int rows, int compression, int t4Options,

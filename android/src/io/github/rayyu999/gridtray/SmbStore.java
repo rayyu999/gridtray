@@ -25,6 +25,16 @@ final class SmbStore {
         }
     }
 
+    static SmbClient.RangeReader rangeReader(CredentialStore.Server s, String relPath) throws IOException {
+        SmbClient c = connect(s);
+        try {
+            return c.openRangeReader(relPath);
+        } catch (IOException | RuntimeException e) {
+            c.close();
+            throw e;
+        }
+    }
+
     static WebDavStore.Stream open(CredentialStore.Server s, String relPath, String range) throws IOException {
         SmbClient c = connect(s);
         try {

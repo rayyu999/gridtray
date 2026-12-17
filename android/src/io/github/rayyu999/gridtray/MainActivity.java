@@ -41,6 +41,7 @@ import java.io.StringReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -50,6 +51,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 
 /** WebView shell + JSON bridge for the GridTray front end. */
 public final class MainActivity extends Activity {
@@ -59,9 +61,11 @@ public final class MainActivity extends Activity {
     private static final int MAX_TEXT_BYTES = 256 * 1024;
     private static final long MAX_TIFF_BYTES = 128L * 1024 * 1024;
     private static final int THUMB_MAX_PIXELS = 360_000;
-    // Grid tiles request several TIFFs at once; decoding one 100 MB scan holds ~100 MB+ of buffers, so serialize.
-    // shortcut: thumbnails still read + decode the whole file; cache them if large TIFF folders feel slow.
+    // Grid tiles request several TIFFs at once; decoding one 100 MB scan holds ~100 MB+ of buffers, so serialize decodes.
     private final Object tiffLock = new Object();
+    // Thumbnails are downloaded to temp files (no big heap buffers) and decoded one at a time; cap disk/bandwidth use.
+    private final Semaphore tiffDownloads = new Semaphore(3);
+    private volatile long previewEpoch;
     // Atom feed avoids the 60/hour unauthenticated GitHub API rate limit; prereleases are recognized by their semver tag suffix.
     private static final String RELEASES_URL = "https://github.com/rayyu999/gridtray/releases.atom";
     private static final String UPDATE_APK = "GridTray-Android.apk";
@@ -168,11 +172,7 @@ public final class MainActivity extends Activity {
         String rel = "";
         for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
         String mime = mimeOf(rel);
-        if ("image/tiff".equals(mime)) {
-            WebDavStore.Stream s = openRemote(server, rel, null);
-            return tiffRaw(s.body, parseLong(s.headers == null ? null : s.headers.get("content-length"), -1),
-                "1".equals(uri.getQueryParameter("thumb")));
-        }
+        if ("image/tiff".equals(mime)) return remoteTiff(server, rel, "1".equals(uri.getQueryParameter("thumb")));
         boolean text = isText(mime);
         String range = header(request.getRequestHeaders(), "Range");
         WebDavStore.Stream s = openRemote(server, rel, text ? null : range);
@@ -199,7 +199,7 @@ public final class MainActivity extends Activity {
         File f = LocalStore.resolve(rel);
         if (!f.isFile()) return notFound();
         String mime = mimeOf(rel);
-        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f), f.length(), "1".equals(request.getUrl().getQueryParameter("thumb")));
+        if ("image/tiff".equals(mime)) return localTiff(f, rel, "1".equals(request.getUrl().getQueryParameter("thumb")));
         boolean text = isText(mime);
         long length = f.length();
         Map<String, String> headers = new HashMap<>();
@@ -247,26 +247,232 @@ public final class MainActivity extends Activity {
 
     // Android and WebView cannot decode TIFF, so decode natively and hand the page a JPEG.
     // Failures return 415 with a short UTF-8 reason that the page shows instead of a generic message.
-    private WebResourceResponse tiffRaw(InputStream in, long hint, boolean thumb) {
+    // shortcut: remote cache key is serverId|path without mtime; replacing a file in place keeps the old thumbnail until cache is cleared.
+    // shortcut: the cacheDir thumbnail files are never evicted; clear app cache if they grow.
+    private File tiffCacheFile(CredentialStore.Server server, String rel) {
+        return new File(tiffCacheDir(), hashKey(server.id + "|" + rel) + ".jpg");
+    }
+
+    private File tiffCacheDir() {
+        File d = new File(getCacheDir(), "tiff-thumbs");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static String hashKey(String s) {
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder b = new StringBuilder(h.length * 2);
+            for (byte x : h) b.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+            return b.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    private static WebResourceResponse jpegResponse(byte[] out) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Content-Length", String.valueOf(out.length));
+        headers.put("Cache-Control", "no-store");
+        return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
+    }
+
+    private static WebResourceResponse cachedThumb(File cache) {
+        if (!cache.isFile() || cache.length() == 0 || cache.length() > 4 * 1024 * 1024) return null;
+        byte[] b = new byte[(int) cache.length()];
+        try (InputStream in = new FileInputStream(cache)) {
+            int o = 0;
+            while (o < b.length) {
+                int n = in.read(b, o, b.length - o);
+                if (n < 0) return null;
+                o += n;
+            }
+            return jpegResponse(b);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private WebResourceResponse remoteTiff(CredentialStore.Server server, String rel, boolean thumb) {
+        long epoch = previewEpoch;
+        if (!thumb) previewEpoch++;
+        File cache = tiffCacheFile(server, rel);
+        if (thumb) {
+            WebResourceResponse hit = cachedThumb(cache);
+            if (hit != null) return hit;
+        }
+        File tmp = null;
+        boolean slot = false;
+        try {
+            WebDavStore.Stream s = openRemote(server, rel, null);
+            long hint = parseLong(s.headers == null ? null : s.headers.get("content-length"), -1);
+            if (hint > MAX_TIFF_BYTES) {
+                s.close();
+                return tiffError("文件过大（超过 " + (MAX_TIFF_BYTES >> 20) + " MB）");
+            }
+            if (thumb && hint > 4 * 1024 * 1024) {
+                s.close();
+                s = null;
+                TiffDecoder.Source src = null;
+                try {
+                    tiffDownloads.acquire();
+                    slot = true;
+                    src = rangeSource(server, rel, hint, epoch);
+                    TiffDecoder.Sampled plan = TiffDecoder.sample(src, THUMB_MAX_PIXELS);
+                    if (plan != null) {
+                        byte[] rows = plan.fetchRows();
+                        src.close();
+                        src = null;
+                        tiffDownloads.release();
+                        slot = false;
+                        synchronized (tiffLock) {
+                            WebResourceResponse hit = cachedThumb(cache);
+                            if (hit != null) return hit;
+                            TiffDecoder.Image img = plan.decode(rows);
+                            byte[] out = encodeJpeg(img.argb, img.width, img.height, 80);
+                            writeCache(cache, out);
+                            return jpegResponse(out);
+                        }
+                    }
+                } catch (AbortedException e) {
+                    return tiffError("已取消");
+                } catch (Exception ignored) {
+                    // Range unsupported, unsupported layout or read failed: fall back to a full download below.
+                } finally {
+                    if (src != null) src.close();
+                    if (slot) {
+                        tiffDownloads.release();
+                        slot = false;
+                    }
+                }
+                s = openRemote(server, rel, null);
+                hint = parseLong(s.headers == null ? null : s.headers.get("content-length"), -1);
+                if (hint > MAX_TIFF_BYTES) {
+                    s.close();
+                    return tiffError("文件过大（超过 " + (MAX_TIFF_BYTES >> 20) + " MB）");
+                }
+            }
+            File dir = new File(getCacheDir(), "tiff-tmp");
+            if (!dir.exists()) dir.mkdirs();
+            tmp = new File(dir, hashKey(server.id + "|" + rel) + "-" + Thread.currentThread().getId() + "-" + System.nanoTime() + ".tmp");
+            if (thumb) {
+                tiffDownloads.acquire();
+                slot = true;
+            }
+            try (InputStream in = s.body; OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                long total = 0;
+                for (int n; (n = in.read(buf)) != -1; ) {
+                    total += n;
+                    if (thumb && previewEpoch != epoch) return tiffError("已取消");
+                    if (total > MAX_TIFF_BYTES) return tiffError("文件过大（超过 " + (MAX_TIFF_BYTES >> 20) + " MB）");
+                    out.write(buf, 0, n);
+                }
+            } finally {
+                if (slot) tiffDownloads.release();
+                slot = false;
+            }
+            File f = tmp;
+            tmp = null;
+            return decodeTiffFile(f, thumb, cache, true);
+        } catch (OutOfMemoryError e) {
+            return tiffError("图片过大，内存不足");
+        } catch (Exception e) {
+            String reason = e.getMessage();
+            return tiffError(reason == null || reason.isEmpty() ? "无法解码 TIFF" : reason);
+        } finally {
+            if (slot) tiffDownloads.release();
+            if (tmp != null) tmp.delete();
+        }
+    }
+
+    private static final class AbortedException extends IOException { }
+
+    // Kept-alive range requests; unsupported servers throw and callers fall back to a full download.
+    // Abort in-flight thumbnail reads when a preview starts so the tapped file does not share bandwidth with grid tiles.
+    private TiffDecoder.Source rangeSource(CredentialStore.Server server, String rel, long length, long epoch) throws IOException {
+        final SmbClient.RangeReader smb = isSmb(server) ? SmbStore.rangeReader(server, rel) : null;
+        final WebDavStore.RangeReader dav = smb == null ? WebDavStore.rangeReader(server, rel) : null;
+        return new TiffDecoder.Source() {
+            @Override public long length() { return length; }
+            @Override public byte[] read(long off, int len) throws IOException {
+                if (previewEpoch != epoch) throw new AbortedException();
+                return smb != null ? smb.read(off, len) : dav.read(off, len);
+            }
+            @Override public void close() {
+                if (smb != null) smb.close();
+                if (dav != null) dav.close();
+            }
+        };
+    }
+
+    private WebResourceResponse localTiff(File f, String rel, boolean thumb) {
+        File cache = new File(tiffCacheDir(), hashKey("local|" + rel + "|" + f.length()) + ".jpg");
+        if (thumb) {
+            WebResourceResponse hit = cachedThumb(cache);
+            if (hit != null) return hit;
+        }
+        return decodeTiffFile(f, thumb, cache, false);
+    }
+
+    private WebResourceResponse decodeTiffFile(File src, boolean thumb, File cache, boolean deleteSrc) {
         synchronized (tiffLock) {
-            try (InputStream src = in) {
-                TiffDecoder.Image img = TiffDecoder.decode(readAll(src, hint), thumb ? THUMB_MAX_PIXELS : TiffDecoder.MAX_OUT_PIXELS);
-                Bitmap bmp = Bitmap.createBitmap(img.argb, img.width, img.height, Bitmap.Config.ARGB_8888);
-                ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-                bmp.compress(Bitmap.CompressFormat.JPEG, thumb ? 80 : 85, jpeg);
-                bmp.recycle();
-                byte[] out = jpeg.toByteArray();
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Content-Length", String.valueOf(out.length));
-                headers.put("Cache-Control", "no-store");
-                return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
+            try {
+                if (thumb) {
+                    WebResourceResponse hit = cachedThumb(cache);
+                    if (hit != null) return hit;
+                }
+                byte[] out;
+                try (InputStream in = new FileInputStream(src)) {
+                    TiffDecoder.Image img = TiffDecoder.decode(readAll(in, src.length()), thumb ? THUMB_MAX_PIXELS : TiffDecoder.MAX_OUT_PIXELS);
+                    out = encodeJpeg(img.argb, img.width, img.height, thumb ? 80 : 85);
+                    if (!thumb) writeThumbFromDecoded(cache, img.argb, img.width, img.height);
+                }
+                if (thumb) writeCache(cache, out);
+                return jpegResponse(out);
             } catch (OutOfMemoryError e) {
                 return tiffError("图片过大，内存不足");
             } catch (Exception e) {
                 String reason = e.getMessage();
                 return tiffError(reason == null || reason.isEmpty() ? "无法解码 TIFF" : reason);
+            } finally {
+                if (deleteSrc) src.delete();
             }
         }
+    }
+
+    private static byte[] encodeJpeg(int[] argb, int w, int h, int quality) {
+        Bitmap bmp = Bitmap.createBitmap(argb, w, h, Bitmap.Config.ARGB_8888);
+        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, jpeg);
+        bmp.recycle();
+        return jpeg.toByteArray();
+    }
+
+    // A full preview also warms the grid thumbnail, so returning to the list shows that tile immediately.
+    private static void writeThumbFromDecoded(File cache, int[] argb, int w, int h) {
+        try {
+            int step = 1;
+            while ((long) ((w + step - 1) / step) * ((h + step - 1) / step) > THUMB_MAX_PIXELS) step++;
+            int tw = (w + step - 1) / step, th = (h + step - 1) / step;
+            int[] small = argb;
+            if (step > 1) {
+                small = new int[tw * th];
+                for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) small[y * tw + x] = argb[(y * step) * w + x * step];
+            }
+            writeCache(cache, encodeJpeg(small, tw, th, 80));
+        } catch (Exception | OutOfMemoryError ignored) { }
+    }
+
+    private static void writeCache(File cache, byte[] jpeg) {
+        File tmp = new File(cache.getParentFile(), cache.getName() + "." + Thread.currentThread().getId() + ".tmp");
+        try (OutputStream o = new FileOutputStream(tmp)) {
+            o.write(jpeg);
+        } catch (Exception e) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(cache)) tmp.delete();
     }
 
     private static WebResourceResponse tiffError(String reason) {

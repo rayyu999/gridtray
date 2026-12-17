@@ -549,6 +549,112 @@ final class WebDavStore {
         return new Stream(r);
     }
 
+    /**
+     * Sequential byte-range reader over one kept-alive HTTP connection (Basic auth only; fall back to open() otherwise).
+     * shortcut: no redirect, Digest auth or chunked-body handling; such servers make read() fail and callers use a full GET.
+     */
+    static final class RangeReader implements Closeable {
+        private final String host, path, auth;
+        private final int port;
+        private final boolean https;
+        private Socket socket;
+        private BufferedInputStream in;
+        private boolean unsupported;
+
+        RangeReader(CredentialStore.Server server, String relPath) throws IOException {
+            URI uri;
+            try { uri = URI.create(buildUrl(server, relPath, false)); }
+            catch (Exception e) { throw new IOException("WebDAV 地址无效"); }
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            https = "https".equals(scheme);
+            if (!https && !"http".equals(scheme)) throw new IOException("WebDAV 地址无效");
+            host = uri.getHost();
+            if (host == null) throw new IOException("WebDAV 地址无效");
+            port = uri.getPort() > 0 ? uri.getPort() : (https ? 443 : 80);
+            String p = uri.getRawPath();
+            if (p == null || p.isEmpty()) p = "/";
+            if (uri.getRawQuery() != null) p += "?" + uri.getRawQuery();
+            path = p;
+            auth = (!server.username.isEmpty() || !server.password.isEmpty())
+                ? basicAuth(server.username, server.password) : null;
+        }
+
+        byte[] read(long off, int len) throws IOException {
+            if (len <= 0) return new byte[0];
+            if (unsupported) throw new IOException("服务器不支持分段读取");
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    return request(off, len);
+                } catch (RangeUnsupported e) {
+                    unsupported = true;
+                    close();
+                    throw new IOException("服务器不支持分段读取");
+                } catch (IOException e) {
+                    close();
+                    if (attempt >= 1) throw e;
+                }
+            }
+        }
+
+        private byte[] request(long off, int len) throws IOException {
+            if (socket == null || socket.isClosed() || socket.isInputShutdown() || socket.isOutputShutdown()) {
+                socket = openSocket(host, port, https);
+                in = new BufferedInputStream(socket.getInputStream(), 16384);
+            }
+            StringBuilder req = new StringBuilder();
+            req.append("GET ").append(path).append(" HTTP/1.1\r\n");
+            boolean defaultPort = (https && port == 443) || (!https && port == 80);
+            req.append("Host: ").append(host).append(defaultPort ? "" : ":" + port).append("\r\n");
+            req.append("User-Agent: GridTray-Android\r\n");
+            req.append("Connection: keep-alive\r\n");
+            if (auth != null) req.append("Authorization: ").append(auth).append("\r\n");
+            req.append("Range: bytes=").append(off).append('-').append(off + len - 1).append("\r\n\r\n");
+            OutputStream out = socket.getOutputStream();
+            out.write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+            String statusLine = readLine(in);
+            if (statusLine == null || !statusLine.startsWith("HTTP/")) throw new IOException("WebDAV 服务器响应无效");
+            String[] parts = statusLine.split(" ");
+            int status = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+            Map<String, String> headers = new LinkedHashMap<>();
+            String line;
+            while ((line = readLine(in)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT), line.substring(colon + 1).trim());
+            }
+            String te = headers.get("transfer-encoding");
+            String cl = headers.get("content-length");
+            if (status != 206 || te != null || cl == null || !cl.trim().equals(String.valueOf(len))) throw new RangeUnsupported();
+            String cr = headers.get("content-range");
+            if (cr == null || !cr.trim().startsWith("bytes " + off + "-")) throw new RangeUnsupported();
+            byte[] b = new byte[len];
+            int o = 0;
+            while (o < len) {
+                int n = in.read(b, o, len - o);
+                if (n < 0) throw new IOException("读取失败");
+                o += n;
+            }
+            String conn = headers.get("connection");
+            if (conn != null && conn.toLowerCase(Locale.ROOT).contains("close")) close();
+            return b;
+        }
+
+        @Override public void close() {
+            try { if (in != null) in.close(); } catch (Exception ignored) { }
+            try { if (socket != null) socket.close(); } catch (Exception ignored) { }
+            in = null;
+            socket = null;
+        }
+    }
+
+    private static final class RangeUnsupported extends IOException {
+        RangeUnsupported() { super("range unsupported"); }
+    }
+
+    static RangeReader rangeReader(CredentialStore.Server server, String relPath) throws IOException {
+        return new RangeReader(server, relPath);
+    }
+
     void download(CredentialStore.Server server, String relPath, OutputStream out, Progress progress) throws IOException {
         try (Stream s = open(server, relPath, null)) {
             long total = -1;

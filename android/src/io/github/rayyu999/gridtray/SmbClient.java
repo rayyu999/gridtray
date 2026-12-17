@@ -670,6 +670,49 @@ final class SmbClient implements Closeable {
         return a;
     }
 
+    /** Sequential random-access reader over one open SMB handle; owns this connection and closes it on close(). */
+    static final class RangeReader implements Closeable {
+        private final SmbClient client;
+        private final byte[] fid;
+        private final long length;
+        private boolean closed;
+
+        RangeReader(SmbClient client, byte[] fid, long length) {
+            this.client = client; this.fid = fid; this.length = length;
+        }
+
+        byte[] read(long off, int len) throws IOException {
+            if (closed) throw new IOException("流已关闭");
+            if (len <= 0) return new byte[0];
+            if (off < 0 || off + len > length) throw new IOException("读取失败");
+            byte[] out = new byte[len];
+            int done = 0;
+            while (done < len) {
+                byte[] chunk = client.readChunk(fid, off + done, Math.min(len - done, CHUNK));
+                if (chunk.length == 0) throw new IOException("读取失败");
+                int n = Math.min(chunk.length, len - done);
+                System.arraycopy(chunk, 0, out, done, n);
+                done += n;
+            }
+            return out;
+        }
+
+        @Override public void close() {
+            if (closed) return;
+            closed = true;
+            client.closeQuietly(fid);
+            client.close();
+        }
+    }
+
+    RangeReader openRangeReader(String relPath) throws IOException {
+        Resp r = createReq(fullPath(relPath), READ_ACCESS, FILE_OPEN, OPT_NON_DIRECTORY, 0);
+        if (r.status != STATUS_SUCCESS) throw openError(r.status, false);
+        long[] size = new long[1];
+        byte[] fid = fileId(r, size, null);
+        return new RangeReader(this, fid, size[0]);
+    }
+
     /** Opens a file for streaming; the returned Stream owns this connection and closes it on close(). */
     public Stream open(String relPath, String range) throws IOException {
         Resp r = createReq(fullPath(relPath), READ_ACCESS, FILE_OPEN, OPT_NON_DIRECTORY, 0);

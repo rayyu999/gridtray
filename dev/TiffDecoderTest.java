@@ -25,6 +25,7 @@ public class TiffDecoderTest {
     public static void main(String[] args) throws Exception {
         imageIoCompressions();
         handcrafted();
+        sampledRows();
         System.out.println("TiffDecoderTest OK (" + checks + " checks)");
     }
 
@@ -346,6 +347,73 @@ public class TiffDecoderTest {
         expectBad(tiled.build(), "tiled without tile length");
         Tiff jpeg = new Tiff(8, 8); jpeg.compression = 7; jpeg.strips.add(new byte[8]);
         expectBad(jpeg.build(), "JPEG compression");
+    }
+
+    static final class CountingSource implements TiffDecoder.Source {
+        final byte[] d;
+        long read;
+        CountingSource(byte[] d) { this.d = d; }
+        @Override public long length() { return d.length; }
+        @Override public byte[] read(long off, int len) throws IOException {
+            read += len;
+            return java.util.Arrays.copyOfRange(d, (int) off, (int) off + len);
+        }
+    }
+
+    static void sampledRows() throws Exception {
+        for (boolean le : new boolean[]{true, false}) for (boolean pred : new boolean[]{false, true}) for (int bits : new int[]{8, 16}) {
+            int w = 640, h = 480, samples = 3, rps = 17;
+            int rowBytes = w * samples * bits / 8;
+            Tiff t = new Tiff(w, h);
+            t.le = le; t.bits = bits; t.samples = samples; t.photometric = 2; t.rowsPerStrip = rps;
+            if (pred) t.predictor = 2;
+            byte[] all = new byte[w * h * rowBytes / w];
+            for (int y = 0; y < h; y++) {
+                byte[] rowsrc = new byte[rowBytes];
+                if (bits == 8) {
+                    for (int x = 0; x < w; x++) for (int c = 0; c < samples; c++) rowsrc[x * samples + c] = (byte) (x * 3 + y * 5 + c * 40);
+                } else {
+                    for (int x = 0; x < w; x++) for (int c = 0; c < samples; c++) {
+                        int v = (x * 7919 + y * 104729 + c * 15485) & 0xFFFF;
+                        int p = (x * samples + c) * 2;
+                        rowsrc[p] = (byte) (le ? v & 255 : v >> 8);
+                        rowsrc[p + 1] = (byte) (le ? v >> 8 : v & 255);
+                    }
+                }
+                if (pred) {
+                    if (bits == 8) for (int i = rowBytes - 1; i >= samples; i--) rowsrc[i] = (byte) (rowsrc[i] - rowsrc[i - samples]);
+                    else for (int i = w * samples - 1; i >= samples; i--) {
+                        int p = i * 2, q = (i - samples) * 2;
+                        int v = (le ? (rowsrc[p] & 255) | (rowsrc[p + 1] & 255) << 8 : (rowsrc[p] & 255) << 8 | (rowsrc[p + 1] & 255));
+                        int pv = (le ? (rowsrc[q] & 255) | (rowsrc[q + 1] & 255) << 8 : (rowsrc[q] & 255) << 8 | (rowsrc[q + 1] & 255));
+                        int dv = (v - pv) & 0xFFFF;
+                        rowsrc[p] = (byte) (le ? dv & 255 : dv >> 8);
+                        rowsrc[p + 1] = (byte) (le ? dv >> 8 : dv & 255);
+                    }
+                }
+                System.arraycopy(rowsrc, 0, all, y * rowBytes, rowBytes);
+            }
+            for (int sy = 0; sy < h; sy += rps) {
+                int n = Math.min(rps, h - sy);
+                byte[] strip = new byte[n * rowBytes];
+                System.arraycopy(all, sy * rowBytes, strip, 0, strip.length);
+                t.strips.add(strip);
+            }
+            byte[] full = t.build();
+            CountingSource src = new CountingSource(full);
+            TiffDecoder.Sampled plan = TiffDecoder.sample(src, 100);
+            check(plan != null, "sampled null " + le + "/" + pred + "/" + bits);
+            TiffDecoder.Image got = plan.decode(plan.fetchRows());
+            TiffDecoder.Image want = TiffDecoder.decode(full, 100);
+            check(got.width == want.width && got.height == want.height, "sampled size " + got.width + "x" + got.height);
+            for (int i = 0; i < want.argb.length; i++) check(got.argb[i] == want.argb[i], "sampled pixel " + i);
+            check(src.read < full.length / 3, "sampled read too much: " + src.read + " of " + full.length);
+        }
+        // Compressed and tiled files decline sampling (caller falls back to a full read).
+        Tiff lzw = new Tiff(8, 8); lzw.compression = 5; lzw.strips.add(new byte[8]);
+        check(TiffDecoder.sample(new CountingSource(lzw.build()), 10) == null, "compressed sampled");
+        Tiff tiled = new Tiff(8, 8); tiled.tileTag = true; tiled.strips.add(new byte[8]); tiled.rowsPerStrip = 1;
+        check(TiffDecoder.sample(new CountingSource(tiled.build()), 10) == null, "tiled sampled");
     }
 
     static void expectBad(byte[] data, String what) {
