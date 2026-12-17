@@ -306,6 +306,16 @@ public class TiffDecoderTest {
             }
         }
 
+        // Thumbnail limit: small output cap forces a bigger subsample step.
+        {
+            BufferedImage src = new BufferedImage(120, 90, BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < 90; y++) for (int x = 0; x < 120; x++) src.setRGB(x, y, ((x * 2) << 16) | ((y * 2) << 8) | ((x * y) & 255));
+            TiffDecoder.Image thumb = TiffDecoder.decode(writeImageIo(src, "LZW"), 100);
+            check(thumb.width * thumb.height <= 100, "thumb pixels " + thumb.width + "x" + thumb.height);
+            check(thumb.width == 11 && thumb.height == 9, "thumb size " + thumb.width + "x" + thumb.height);
+            expectPixel(thumb, 1, 1, src.getRGB(11, 11));
+        }
+
         // CMYK: naive conversion without ICC profile.
         {
             Tiff t = new Tiff(4, 1); t.samples = 4; t.photometric = 5;

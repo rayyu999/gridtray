@@ -18,7 +18,7 @@ final class TiffDecoder {
         Image(int width, int height, int[] argb) { this.width = width; this.height = height; this.argb = argb; }
     }
 
-    private static final int MAX_OUT_PIXELS = 4_000_000;
+    static final int MAX_OUT_PIXELS = 4_000_000;
     private static final int MAX_BLOCK_BYTES = 256 * 1024 * 1024;
     private static final int TAG_WIDTH = 256, TAG_HEIGHT = 257, TAG_BITS = 258, TAG_COMPRESSION = 259,
         TAG_PHOTOMETRIC = 262, TAG_FILL_ORDER = 266, TAG_STRIP_OFFSETS = 273, TAG_SAMPLES = 277,
@@ -28,7 +28,9 @@ final class TiffDecoder {
 
     private TiffDecoder() { }
 
-    static Image decode(byte[] d) throws IOException {
+    static Image decode(byte[] d) throws IOException { return decode(d, MAX_OUT_PIXELS); }
+
+    static Image decode(byte[] d, int maxPixels) throws IOException {
         if (d.length < 8) throw bad("不是有效的 TIFF 文件");
         boolean le;
         if (d[0] == 'I' && d[1] == 'I') le = true;
@@ -131,8 +133,8 @@ final class TiffDecoder {
         }
         if (counts.length < blocks) throw bad("TIFF 文件已损坏");
 
-        int step = 1;
-        while ((long) ((width + step - 1) / step) * ((height + step - 1) / step) > MAX_OUT_PIXELS) step++;
+        int step = 1, limit = Math.max(1, maxPixels);
+        while ((long) ((width + step - 1) / step) * ((height + step - 1) / step) > limit) step++;
         int outW = (width + step - 1) / step, outH = (height + step - 1) / step;
         int[] argb = new int[outW * outH];
 

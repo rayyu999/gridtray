@@ -57,6 +57,10 @@ public final class MainActivity extends Activity {
         + "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-src 'none'; form-action 'none'";
     private static final int MAX_TEXT_BYTES = 256 * 1024;
     private static final long MAX_TIFF_BYTES = 128L * 1024 * 1024;
+    private static final int THUMB_MAX_PIXELS = 360_000;
+    // Grid tiles request several TIFFs at once; decoding one 100 MB scan holds ~100 MB+ of buffers, so serialize.
+    // shortcut: thumbnails still read + decode the whole file; cache them if large TIFF folders feel slow.
+    private final Object tiffLock = new Object();
     // Atom feed avoids the 60/hour unauthenticated GitHub API rate limit; prereleases are recognized by their semver tag suffix.
     private static final String RELEASES_URL = "https://github.com/rayyu999/gridtray/releases.atom";
     private static final int REQ_UPLOAD = 1, REQ_DOWNLOAD_DIR = 2;
@@ -164,7 +168,8 @@ public final class MainActivity extends Activity {
         String mime = mimeOf(rel);
         if ("image/tiff".equals(mime)) {
             WebDavStore.Stream s = openRemote(server, rel, null);
-            return tiffRaw(s.body, parseLong(s.headers == null ? null : s.headers.get("content-length"), -1));
+            return tiffRaw(s.body, parseLong(s.headers == null ? null : s.headers.get("content-length"), -1),
+                "1".equals(uri.getQueryParameter("thumb")));
         }
         boolean text = isText(mime);
         String range = header(request.getRequestHeaders(), "Range");
@@ -192,7 +197,7 @@ public final class MainActivity extends Activity {
         File f = LocalStore.resolve(rel);
         if (!f.isFile()) return notFound();
         String mime = mimeOf(rel);
-        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f), f.length());
+        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f), f.length(), "1".equals(request.getUrl().getQueryParameter("thumb")));
         boolean text = isText(mime);
         long length = f.length();
         Map<String, String> headers = new HashMap<>();
@@ -240,23 +245,25 @@ public final class MainActivity extends Activity {
 
     // Android and WebView cannot decode TIFF, so decode natively and hand the page a JPEG.
     // Failures return 415 with a short UTF-8 reason that the page shows instead of a generic message.
-    private WebResourceResponse tiffRaw(InputStream in, long hint) {
-        try (InputStream src = in) {
-            TiffDecoder.Image img = TiffDecoder.decode(readAll(src, hint));
-            Bitmap bmp = Bitmap.createBitmap(img.argb, img.width, img.height, Bitmap.Config.ARGB_8888);
-            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.JPEG, 85, jpeg);
-            bmp.recycle();
-            byte[] out = jpeg.toByteArray();
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Content-Length", String.valueOf(out.length));
-            headers.put("Cache-Control", "no-store");
-            return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
-        } catch (OutOfMemoryError e) {
-            return tiffError("图片过大，内存不足");
-        } catch (Exception e) {
-            String reason = e.getMessage();
-            return tiffError(reason == null || reason.isEmpty() ? "无法解码 TIFF" : reason);
+    private WebResourceResponse tiffRaw(InputStream in, long hint, boolean thumb) {
+        synchronized (tiffLock) {
+            try (InputStream src = in) {
+                TiffDecoder.Image img = TiffDecoder.decode(readAll(src, hint), thumb ? THUMB_MAX_PIXELS : TiffDecoder.MAX_OUT_PIXELS);
+                Bitmap bmp = Bitmap.createBitmap(img.argb, img.width, img.height, Bitmap.Config.ARGB_8888);
+                ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+                bmp.compress(Bitmap.CompressFormat.JPEG, thumb ? 80 : 85, jpeg);
+                bmp.recycle();
+                byte[] out = jpeg.toByteArray();
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Content-Length", String.valueOf(out.length));
+                headers.put("Cache-Control", "no-store");
+                return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
+            } catch (OutOfMemoryError e) {
+                return tiffError("图片过大，内存不足");
+            } catch (Exception e) {
+                String reason = e.getMessage();
+                return tiffError(reason == null || reason.isEmpty() ? "无法解码 TIFF" : reason);
+            }
         }
     }
 

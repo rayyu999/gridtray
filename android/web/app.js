@@ -463,7 +463,7 @@
       const isImg = !e.folder && kind === 'image';
       const badge = kind === 'video' ? `<span class="badge">${ICON.play}</span>` : '';
       return `<div class="tile${sel ? ' selected' : ''}" data-item data-path="${esc(e.path)}" data-folder="${e.folder ? 1 : 0}">
-        <div class="thumb t-${kind}">${ICON.kind[kind]}${isImg ? `<img data-thumb loading="lazy" decoding="async" alt="" src="${api.rawUrl(state.server.id, e.path)}">` : ''}${badge}</div>
+        <div class="thumb t-${kind}">${ICON.kind[kind]}${isImg ? `<img data-thumb loading="lazy" decoding="async" alt="" src="${api.rawUrl(state.server.id, e.path)}?thumb=1">` : ''}${badge}</div>
         <span class="check">${ICON.check}</span>
         <div class="tile-main"><div class="tile-name">${esc(e.name)}</div><div class="tile-meta">${esc(e.folder ? fmtDate(e.mtime) : fmtSize(e.size))}</div></div>
       </div>`;
