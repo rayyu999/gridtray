@@ -54,7 +54,9 @@
 
 ## 验证记录
 - 本机无头 Chrome + `dev/mock.js`（`node dev/serve.js 5173`）覆盖：服务器增删改查与测试失败/认证失败/成功、目录浏览、网格/列表、排序升降序、长按多选、全选、新建（空/非法/同名校验）、重命名（校验/主名选择/执行）、删除（确认/执行）、移动/复制（picker 进入子目录/自身保护/执行）、上传/下载进度与完成、下拉刷新、右滑返回、预览（图片/文本/不支持格式 toast）、深浅色截图、各页面可点区域 ≥44px、无 JS 异常。
-- 未验证风险：真机 WebView 版本兼容（JS/CSS）、WebMessagePort 桥真实收发、SAF 上传下载、真实 WebDAV 服务器（PROPFIND/MOVE/COPY/Digest/Basic/重定向/中文路径/证书错误）、大文件与弱网表现、振动、系统返回键拦截。
+- Android 15（API 35，arm64）模拟器（`system-images;android-35;default;arm64-v8a`，`-gpu host`）验证：安装启动、欢迎页、添加服务器表单、WebMessagePort 桥、Keystore 保存并在重启后解密、真实 HTTP WebDAV 服务器的 `serverTest` PROPFIND（Basic 认证）、列目录、文本预览 `/raw/` GET、系统返回键关闭预览、网格切换。未验证：SAF 上传/下载、图片/音视频预览、Digest、HTTPS/TLS、API 26–34 真机。
+- 已知修复：v0.1.0-alpha.1 启动即闪退——`CredentialStore` 原先在 `MainActivity` 字段初始化阶段（Activity 未 attach，Context 为空）调用 `getSharedPreferences` 触发 NPE；已移到 `onCreate` 中创建。alpha.2 起修复。
+- 未验证风险：真机 WebView 版本兼容（JS/CSS）、SAF 上传下载、真实 WebDAV 服务器（MOVE/COPY/Digest/重定向/中文路径/证书错误）、大文件与弱网表现、振动。模拟器 `-gpu swiftshader_indirect` 下关闭预览后出现局部残影，切换 `-gpu host` 不再复现，判断为模拟器渲染问题，真机待观察。
 
 ## 环境
 - 已安装：`/opt/homebrew/opt/openjdk@17`、`/opt/homebrew/share/android-commandlinetools`（platforms;android-35、build-tools;35.0.1）。

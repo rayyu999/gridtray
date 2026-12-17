@@ -49,7 +49,7 @@ public final class MainActivity extends Activity {
 
     private final ExecutorService net = Executors.newFixedThreadPool(4);
     private final ExecutorService transfers = Executors.newSingleThreadExecutor();
-    private final CredentialStore store = new CredentialStore(this);
+    private CredentialStore store; // created in onCreate: Activity context is not attached during field init
     private final WebDavStore dav = new WebDavStore();
     private WebView web;
     private WebMessagePort port;
@@ -59,6 +59,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        store = new CredentialStore(this);
         boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         int bg = night ? Color.rgb(18, 18, 20) : Color.rgb(250, 250, 250);
         web = new WebView(this);
