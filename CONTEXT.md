@@ -42,7 +42,7 @@
 本机存储用 `serverId: "local"` 复用 `list/mkdir/move/copy/delete`；预览直链 `/raw/local/<路径>`。`onResume` 也会发 `localAccess` 事件。
 
 启动进入首页（`view: "home"`）：本机存储卡片（用量条、已用/剩余/总量、点击进入或授权）+ WebDAV 服务器列表 + 添加服务器；不再直接进入内部存储。
-底部浮动标签栏切换 首页 / 本机 / 设置（`view: "settings"`：默认视图列表/网格、默认排序、关于）；首页、设置、本机存储根目录显示标签栏，进入子目录/WebDAV 浏览/预览/编辑时隐藏；本机根目录 FAB 上移到标签栏之上。
+底部浮动标签栏切换 首页 / 本机 / 设置（`view: "settings"`：默认视图列表/网格、默认排序、关于）；首页、设置、文件浏览（含本机子目录与 WebDAV 服务器，非本机时不点亮任何项）都显示标签栏；多选、预览、编辑器、picker 时隐藏；文件页 FAB 始终位于标签栏之上。
 
 预览直链：`https://gridtray.invalid/raw/<serverId>/<路径各段 encodeURIComponent 用 / 连接>[/ 目录]`，支持 `Range`（音视频拖动）。
 

@@ -310,7 +310,7 @@
   function renderFiles() {
     const selecting = state.selecting;
     const local = isLocal();
-    const tabShow = local && !state.path && !selecting;
+    const tabShow = !selecting;
     const title = state.path ? nameOf(state.path) : (local ? '内部存储' : '根目录');
     const count = state.loadingList || state.listError ? '' : ' · ' + state.entries.length + ' 项';
     const subtitle = (state.server ? state.server.label : '') + count;
@@ -347,7 +347,7 @@
       ${selecting ? '' : `<div class="pull" id="pull">${ICON.refresh}<span>下拉刷新</span></div>`}
       <main class="scroller" id="scroller">${body}</main>
       ${bottom}
-      ${tabShow ? tabbarHtml('local') : ''}
+      ${tabShow ? tabbarHtml(local ? 'local' : '') : ''}
     </div>`;
   }
 
