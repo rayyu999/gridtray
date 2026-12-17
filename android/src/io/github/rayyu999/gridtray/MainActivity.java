@@ -1,0 +1,522 @@
+package io.github.rayyu999.gridtray;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.WindowInsets;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** WebView shell + JSON bridge for the GridTray front end. */
+public final class MainActivity extends Activity {
+    private static final String ORIGIN = "https://gridtray.invalid";
+    private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        + "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-src 'none'; form-action 'none'";
+    private static final int MAX_TEXT_BYTES = 256 * 1024;
+    private static final int REQ_UPLOAD = 1, REQ_DOWNLOAD_DIR = 2;
+
+    private final ExecutorService net = Executors.newFixedThreadPool(4);
+    private final ExecutorService transfers = Executors.newSingleThreadExecutor();
+    private final CredentialStore store = new CredentialStore(this);
+    private final WebDavStore dav = new WebDavStore();
+    private WebView web;
+    private WebMessagePort port;
+    private JSONObject pendingUpload;
+    private JSONObject pendingDownload;
+    private volatile boolean closed;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        int bg = night ? Color.rgb(18, 18, 20) : Color.rgb(250, 250, 250);
+        web = new WebView(this);
+        web.setBackgroundColor(bg);
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        FrameLayout viewport = safeViewport(web, bg);
+        setContentView(viewport);
+        viewport.requestApplyInsets();
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setUserAgentString(settings.getUserAgentString() + " GridTray/Android");
+        settings.setGeolocationEnabled(false);
+        settings.setSupportMultipleWindows(false);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) { return true; }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
+                try {
+                    if (closed || !"GET".equals(request.getMethod())) return notFound();
+                    String url = request.getUrl().toString();
+                    if (url.startsWith(ORIGIN + "/raw/")) return raw(request);
+                    if (url.startsWith(ORIGIN + "/")) return asset(request.getUrl());
+                } catch (Exception ignored) { /* fall through to 404 */ }
+                return notFound();
+            }
+            @Override public void onPageFinished(WebView v, String url) {
+                if (closed || !(ORIGIN + "/").equals(url) || port != null) return;
+                WebMessagePort[] channel = v.createWebMessageChannel();
+                port = channel[0];
+                port.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
+                    @Override public void onMessage(WebMessagePort p, WebMessage message) {
+                        if (!closed) receive(message.getData());
+                    }
+                });
+                v.postWebMessage(new WebMessage("GridTray", new WebMessagePort[]{channel[1]}), Uri.parse(ORIGIN));
+            }
+        });
+        web.loadUrl(ORIGIN + "/");
+    }
+
+    private static FrameLayout safeViewport(View content, int bg) {
+        // WebView padding does not constrain its HTML viewport; lay out the whole child inside the safe area.
+        FrameLayout viewport = new FrameLayout(content.getContext());
+        viewport.setBackgroundColor(bg);
+        viewport.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        if (Build.VERSION.SDK_INT >= 30) {
+            viewport.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars()
+                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                v.setPadding(b.left, b.top, b.right, b.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        return viewport;
+    }
+
+    private static WebResourceResponse notFound() {
+        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, null);
+    }
+
+    private WebResourceResponse asset(Uri uri) throws IOException {
+        List<String> parts = uri.getPathSegments();
+        String file = parts.isEmpty() ? "index.html" : parts.get(0);
+        if (!file.matches("[a-z0-9-]+\\.(html|js|css)")) return notFound();
+        String type = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Content-Security-Policy", CSP);
+        headers.put("Cache-Control", "no-store");
+        return new WebResourceResponse(type, "UTF-8", 200, "OK", headers, getAssets().open(file));
+    }
+
+    private WebResourceResponse raw(WebResourceRequest request) throws IOException {
+        Uri uri = request.getUrl();
+        List<String> parts = uri.getPathSegments(); // ["raw", serverId, path...]
+        if (parts.size() < 3) return notFound();
+        CredentialStore.Server server = store.get(parts.get(1));
+        if (server == null) return notFound();
+        String rel = "";
+        for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
+        String mime = mimeOf(rel);
+        boolean text = isText(mime);
+        String range = header(request.getRequestHeaders(), "Range");
+        WebDavStore.Stream s = dav.open(server, rel, text ? null : range);
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Accept-Ranges", "bytes");
+        headers.put("Cache-Control", "no-store");
+        if (text) {
+            long known = parseLong(s.headers.get("content-length"), -1);
+            long limit = known >= 0 && known < MAX_TEXT_BYTES ? known : MAX_TEXT_BYTES;
+            if (known >= 0) headers.put("Content-Length", String.valueOf(Math.min(known, MAX_TEXT_BYTES)));
+            return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers,
+                known >= 0 && known <= MAX_TEXT_BYTES ? s.body : new LimitedInputStream(s.body, limit));
+        }
+        String cr = s.headers.get("content-range");
+        if (cr != null) headers.put("Content-Range", cr);
+        String cl = s.headers.get("content-length");
+        if (cl != null) headers.put("Content-Length", cl);
+        return new WebResourceResponse(mime, null, s.status, s.status == 206 ? "Partial Content" : "OK", headers, s.body);
+    }
+
+    private static final class LimitedInputStream extends InputStream {
+        private final InputStream in;
+        private long remaining;
+        LimitedInputStream(InputStream in, long limit) { this.in = in; this.remaining = limit; }
+        @Override public int read() throws IOException {
+            if (remaining <= 0) return -1;
+            int b = in.read();
+            if (b >= 0) remaining--;
+            return b;
+        }
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (remaining <= 0) return -1;
+            int n = in.read(b, off, (int) Math.min(len, remaining));
+            if (n > 0) remaining -= n;
+            return n;
+        }
+        @Override public void close() { try { in.close(); } catch (Exception ignored) { } }
+    }
+
+    private static String header(Map<String, String> headers, String name) {
+        if (headers == null) return null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (name.equalsIgnoreCase(e.getKey())) return e.getValue();
+        }
+        return null;
+    }
+
+    private static long parseLong(String text, long fallback) {
+        if (text == null) return fallback;
+        try { return Long.parseLong(text.trim()); }
+        catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static String mimeOf(String path) {
+        String name = RemoteEntry.nameOf(path).toLowerCase(Locale.ROOT);
+        int dot = name.lastIndexOf('.');
+        String ext = dot < 0 ? "" : name.substring(dot + 1);
+        switch (ext) {
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "gif": return "image/gif";
+            case "webp": return "image/webp";
+            case "bmp": return "image/bmp";
+            case "svg": return "image/svg+xml";
+            case "heic": case "heif": return "image/heic";
+            case "avif": return "image/avif";
+            case "mp4": case "m4v": return "video/mp4";
+            case "webm": return "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "mov": return "video/quicktime";
+            case "3gp": return "video/3gpp";
+            case "mp3": return "audio/mpeg";
+            case "m4a": case "aac": return "audio/mp4";
+            case "wav": return "audio/wav";
+            case "flac": return "audio/flac";
+            case "ogg": case "opus": return "audio/ogg";
+            case "pdf": return "application/pdf";
+            case "txt": case "md": case "log": case "json": case "xml": case "csv": case "js": case "ts":
+            case "css": case "html": case "htm": case "java": case "py": case "sh": case "yml": case "yaml":
+            case "ini": case "conf": case "toml": case "srt": case "m3u8": return "text/plain";
+            default: return "application/octet-stream";
+        }
+    }
+
+    private static boolean isText(String mime) {
+        return "text/plain".equals(mime);
+    }
+
+    // ---- Bridge ----
+
+    private void post(JSONObject o) {
+        if (closed) return;
+        String payload = o.toString();
+        runOnUiThread(() -> {
+            if (!closed && port != null) port.postMessage(new WebMessage(payload));
+        });
+    }
+
+    private void reply(String rid, Object data) {
+        JSONObject o = CredentialStore.json("rid", rid, "ok", true, "data", data == null ? new JSONObject() : data);
+        post(o);
+    }
+
+    private void fail(String rid, String message) {
+        post(CredentialStore.json("rid", rid, "ok", false, "error", message == null ? "操作失败" : message));
+    }
+
+    private void event(String name, JSONObject data) {
+        try { data.put("event", name); } catch (Exception ignored) { }
+        post(data);
+    }
+
+    private static String message(Exception e) {
+        return e.getMessage() == null || e.getMessage().isEmpty() ? "操作失败" : e.getMessage();
+    }
+
+    private void receive(String text) {
+        String rid = "";
+        try {
+            JSONObject msg = new JSONObject(text);
+            rid = msg.optString("rid");
+            String action = msg.getString("action");
+            if ("pickUpload".equals(action)) { startUploadPicker(msg, rid); return; }
+            if ("pickDownloadDir".equals(action)) { startDownloadPicker(msg, rid); return; }
+            final String frid = rid;
+            net.execute(() -> handleWorker(action, msg, frid));
+        } catch (Exception e) {
+            if (!rid.isEmpty()) fail(rid, message(e));
+        }
+    }
+
+    private CredentialStore.Server server(JSONObject msg) throws IOException {
+        CredentialStore.Server s = store.get(msg.optString("serverId"));
+        if (s == null) throw new IOException("服务器配置不存在，请重新添加");
+        return s;
+    }
+
+    private CredentialStore.Server existing(JSONObject msg) {
+        String id = msg.optString("id");
+        return id.isEmpty() ? null : store.get(id);
+    }
+
+    private void handleWorker(String action, JSONObject msg, String rid) {
+        try {
+            switch (action) {
+                case "serversList":
+                    reply(rid, store.publicList());
+                    break;
+                case "serverTest": {
+                    CredentialStore.Server s = CredentialStore.parseInput(msg, existing(msg));
+                    dav.listDir(s, "");
+                    reply(rid, CredentialStore.json("ok", true));
+                    break;
+                }
+                case "serverSave": {
+                    CredentialStore.Server s = CredentialStore.parseInput(msg, existing(msg));
+                    store.save(s);
+                    reply(rid, s.publicJson());
+                    break;
+                }
+                case "serverDelete":
+                    store.delete(msg.getString("id"));
+                    reply(rid, CredentialStore.json());
+                    break;
+                case "list": {
+                    CredentialStore.Server s = server(msg);
+                    List<RemoteEntry> entries = dav.listDir(s, msg.optString("path"));
+                    JSONArray arr = new JSONArray();
+                    for (RemoteEntry e : entries) {
+                        arr.put(CredentialStore.json(
+                            "name", e.name, "path", e.relPath, "folder", e.folder,
+                            "size", e.size, "mtime", e.modifiedMs, "etag", e.etag));
+                    }
+                    reply(rid, arr);
+                    break;
+                }
+                case "mkdir":
+                    dav.mkdir(server(msg), msg.getString("path"));
+                    reply(rid, CredentialStore.json());
+                    break;
+                case "move":
+                    dav.move(server(msg), msg.getString("from"), msg.getString("to"));
+                    reply(rid, CredentialStore.json());
+                    break;
+                case "copy":
+                    dav.copy(server(msg), msg.getString("from"), msg.getString("to"));
+                    reply(rid, CredentialStore.json());
+                    break;
+                case "delete": {
+                    CredentialStore.Server s = server(msg);
+                    JSONArray paths = msg.getJSONArray("paths");
+                    JSONArray failed = new JSONArray();
+                    for (int i = 0; i < paths.length(); i++) {
+                        String path = paths.getString(i);
+                        try { dav.delete(s, path); }
+                        catch (Exception e) { failed.put(CredentialStore.json("path", path, "error", message(e))); }
+                    }
+                    reply(rid, CredentialStore.json("failed", failed));
+                    break;
+                }
+                default:
+                    fail(rid, "未知操作：" + action);
+            }
+        } catch (Exception e) {
+            fail(rid, message(e));
+        }
+    }
+
+    // ---- Upload / download via SAF ----
+
+    private void startUploadPicker(JSONObject msg, String rid) {
+        if (pendingUpload != null || pendingDownload != null) { fail(rid, "请先完成当前的文件选择"); return; }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            pendingUpload = msg;
+            startActivityForResult(intent, REQ_UPLOAD);
+            reply(rid, CredentialStore.json("picking", true));
+        } catch (Exception e) {
+            pendingUpload = null;
+            fail(rid, "系统文件选择器不可用");
+        }
+    }
+
+    private void startDownloadPicker(JSONObject msg, String rid) {
+        if (pendingUpload != null || pendingDownload != null) { fail(rid, "请先完成当前的文件选择"); return; }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            pendingDownload = msg;
+            startActivityForResult(intent, REQ_DOWNLOAD_DIR);
+            reply(rid, CredentialStore.json("picking", true));
+        } catch (Exception e) {
+            pendingDownload = null;
+            fail(rid, "系统文件夹选择器不可用");
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == REQ_UPLOAD) {
+            JSONObject job = pendingUpload;
+            pendingUpload = null;
+            if (job == null) return;
+            List<Uri> uris = new ArrayList<>();
+            if (result == RESULT_OK && data != null) {
+                ClipData clip = data.getClipData();
+                if (clip != null) for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+                if (data.getData() != null && !uris.contains(data.getData())) uris.add(data.getData());
+            }
+            if (uris.isEmpty()) { event("uploadDone", CredentialStore.json("cancelled", true)); return; }
+            final String serverId = job.optString("serverId");
+            final String dir = RemoteEntry.normalizeRel(job.optString("dir"));
+            transfers.execute(() -> runUpload(serverId, dir, uris));
+        } else if (request == REQ_DOWNLOAD_DIR) {
+            JSONObject job = pendingDownload;
+            pendingDownload = null;
+            if (job == null) return;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                event("downloadDone", CredentialStore.json("cancelled", true));
+                return;
+            }
+            Uri tree = data.getData();
+            int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            try { getContentResolver().takePersistableUriPermission(tree, flags); } catch (Exception ignored) { }
+            final String serverId = job.optString("serverId");
+            final JSONArray arr = job.optJSONArray("paths");
+            final List<String> paths = new ArrayList<>();
+            if (arr != null) for (int i = 0; i < arr.length(); i++) paths.add(arr.optString(i));
+            if (paths.isEmpty()) { event("downloadDone", CredentialStore.json("cancelled", true)); return; }
+            transfers.execute(() -> runDownload(serverId, tree, paths));
+        }
+    }
+
+    private String[] queryNameAndSize(Uri uri) {
+        String name = "upload.bin";
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String v = c.getString(idx);
+                    if (v != null && !v.isEmpty()) name = v;
+                }
+            }
+        } catch (Exception ignored) { }
+        return new String[]{name};
+    }
+
+    private void runUpload(String serverId, String dir, List<Uri> uris) {
+        int uploaded = 0;
+        JSONArray failed = new JSONArray();
+        File tmpDir = new File(getCacheDir(), "upload");
+        try {
+            CredentialStore.Server srv = store.get(serverId);
+            if (srv == null) throw new IOException("服务器配置不存在，请重新添加");
+            if (!tmpDir.exists()) tmpDir.mkdirs();
+            for (Uri uri : uris) {
+                if (closed) break;
+                String name = "upload.bin";
+                File tmp = new File(tmpDir, "put-" + System.nanoTime());
+                try {
+                    name = queryNameAndSize(uri)[0];
+                    try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+                        if (in == null) throw new IOException("无法读取所选文件");
+                        byte[] buf = new byte[65536];
+                        for (int n; (n = in.read(buf)) != -1; ) out.write(buf, 0, n);
+                    }
+                    final String fname = name;
+                    dav.upload(srv, RemoteEntry.join(dir, name), tmp,
+                        (done, total) -> event("uploadProgress", CredentialStore.json("name", fname, "sent", done, "total", total)));
+                    uploaded++;
+                } catch (Exception e) {
+                    failed.put(CredentialStore.json("name", name, "error", message(e)));
+                } finally {
+                    tmp.delete();
+                }
+            }
+        } catch (Exception e) {
+            failed.put(CredentialStore.json("name", "", "error", message(e)));
+        }
+        event("uploadDone", CredentialStore.json("uploaded", uploaded, "failed", failed, "dir", dir, "serverId", serverId));
+    }
+
+    private void runDownload(String serverId, Uri tree, List<String> paths) {
+        int saved = 0;
+        JSONArray failed = new JSONArray();
+        try {
+            CredentialStore.Server srv = store.get(serverId);
+            if (srv == null) throw new IOException("服务器配置不存在，请重新添加");
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            for (String path : paths) {
+                String name = RemoteEntry.nameOf(path);
+                try {
+                    // shortcut: relies on the document provider renaming duplicate names; add explicit conflict handling if providers overwrite.
+                    Uri doc = DocumentsContract.createDocument(getContentResolver(), parent, "application/octet-stream", name);
+                    if (doc == null) throw new IOException("无法在所选目录创建文件");
+                    try (OutputStream out = getContentResolver().openOutputStream(doc, "w")) {
+                        if (out == null) throw new IOException("无法写入所选目录");
+                        final String fname = name;
+                        long[] last = {0};
+                        dav.download(srv, path, out, (done, total) -> {
+                            long now = System.currentTimeMillis();
+                            if (done == total || now - last[0] >= 150) {
+                                last[0] = now;
+                                event("downloadProgress", CredentialStore.json("name", fname, "done", done, "total", total));
+                            }
+                        });
+                    }
+                    saved++;
+                } catch (Exception e) {
+                    failed.put(CredentialStore.json("name", name, "error", message(e)));
+                }
+            }
+        } catch (Exception e) {
+            failed.put(CredentialStore.json("name", "", "error", message(e)));
+        }
+        event("downloadDone", CredentialStore.json("saved", saved, "failed", failed));
+    }
+
+    @Override public void onBackPressed() {
+        web.evaluateJavascript("window.gridTrayBack && window.gridTrayBack()", answer -> {
+            if (!"true".equals(answer)) finish();
+        });
+    }
+
+    @Override protected void onDestroy() {
+        closed = true;
+        if (port != null) port.close();
+        web.destroy();
+        net.shutdownNow();
+        transfers.shutdownNow();
+        super.onDestroy();
+    }
+}

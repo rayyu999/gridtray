@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <!-- Local WebView assets load from an HTTPS origin; WebDAV traffic is handled by native sockets, which may target LAN HTTP. -->
+  <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
