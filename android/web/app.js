@@ -161,7 +161,7 @@
   function tabbarHtml(active) {
     const items = [['home', ICON.home, '首页'], ['local', ICON.folder, '本机'], ['settings', ICON.settings, '设置']];
     return '<nav class="tabbar">' + items.map(([k, ic, label]) =>
-      `<button class="${active === k ? 'on' : ''}" data-action="tab-${k}"${active === k ? ' aria-current="page"' : ''}>${ic}<span>${label}</span></button>`).join('') + '</nav>';
+      `<button class="${active === k ? 'on' : ''}" data-action="tab-${k}" aria-label="${label}"${active === k ? ' aria-current="page"' : ''}>${ic}</button>`).join('') + '</nav>';
   }
 
   function renderHome() {
@@ -578,7 +578,21 @@
       const img = document.getElementById('pv-img');
       if (!img) return;
       img.onload = () => { pv.loading = false; const l = app.querySelector('.pv-loading'); if (l) l.remove(); };
-      img.onerror = () => { pv.error = '无法预览这张图片（格式不受支持或文件已变化）'; pv.loading = false; render(); };
+      img.onerror = () => {
+        if (state.preview !== pv) return;
+        pv.error = '无法预览这张图片（格式不受支持或文件已变化）';
+        pv.loading = false;
+        render();
+        // the native TIFF endpoint explains failures in a 415 body; show that reason when present
+        fetch(api.rawUrl(state.server.id, pv.entry.path))
+          .then(r => r.status === 415 ? r.text() : '')
+          .then(t => {
+            if (state.preview !== pv || !t || !t.trim()) return;
+            pv.error = '无法预览：' + t.trim();
+            render();
+          })
+          .catch(() => {});
+      };
     } else if (pv.kind === 'text') {
       if (pv.text != null || pv.fetching) return;
       pv.fetching = true;

@@ -280,6 +280,17 @@ public class TiffDecoderTest {
             expectPixel(img, 3, 0, rgb(95, 191, 191));
         }
 
+        // CCITT RLE: byte-aligned rows without EOL; fax "white" is sample 0, so photometric 1 shows it black.
+        {
+            Tiff t = new Tiff(4, 1); t.bits = 1; t.photometric = 1; t.compression = 2;
+            t.strips.add(new byte[]{0x7C}); // white run 2 (0111) + black run 2 (11) + pad
+            TiffDecoder.Image img = TiffDecoder.decode(t.build());
+            expectPixel(img, 0, 0, rgb(0, 0, 0));
+            expectPixel(img, 1, 0, rgb(0, 0, 0));
+            expectPixel(img, 2, 0, rgb(255, 255, 255));
+            expectPixel(img, 3, 0, rgb(255, 255, 255));
+        }
+
         // Rejections.
         expectBad(new byte[]{0, 1, 2, 3, 4, 5, 6, 7}, "garbage");
         Tiff ccitt = new Tiff(8, 8); ccitt.compression = 3; ccitt.strips.add(new byte[8]);

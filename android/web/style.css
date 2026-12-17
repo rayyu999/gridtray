@@ -204,11 +204,11 @@ svg { display: block; flex: none; }
 }
 .tabbar button {
   flex: 1; min-width: 0; height: 50px; border-radius: 999px;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
-  color: var(--text-2); font-size: 11px; font-weight: 500;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-2);
   transition: background .15s, color .15s;
 }
-.tabbar button svg { width: 22px; height: 22px; }
+.tabbar button svg { width: 24px; height: 24px; }
 .tabbar button.on { background: var(--accent-soft); color: var(--accent-fg); font-weight: 600; }
 .tabbar button:active { background: var(--surface-2); }
 .tabbed .scroller { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
