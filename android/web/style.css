@@ -214,8 +214,8 @@ svg { display: block; flex: none; }
 /* ---- Files: crumbs, pull, transfer ---- */
 .crumbs {
   flex: 0 0 auto;
-  height: 48px;
-  display: flex; align-items: center; gap: 2px;
+  height: 44px;
+  display: flex; align-items: center; gap: 0;
   padding: 0 8px;
   overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
   background: var(--surface);
@@ -223,12 +223,16 @@ svg { display: block; flex: none; }
 }
 .crumbs::-webkit-scrollbar { display: none; }
 .crumb {
-  flex: none; height: var(--tap); padding: 0 10px; border-radius: 999px;
+  position: relative; z-index: 0;
+  flex: none; height: var(--tap); min-width: var(--tap); padding: 0 8px; border-radius: 999px;
   font-size: 13px; color: var(--text-2); white-space: nowrap;
   max-width: 160px; overflow: hidden; text-overflow: ellipsis;
 }
-.crumb.cur { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.crumb:active { background: var(--surface-2); }
+/* 32px visual pill inside the 44px touch target */
+.crumb::before { content: ''; position: absolute; left: 0; right: 0; top: 6px; bottom: 6px; border-radius: 999px; z-index: -1; }
+.crumb.cur { color: var(--accent); font-weight: 600; }
+.crumb.cur::before { background: var(--accent-soft); }
+.crumb:active::before { background: var(--surface-2); }
 .crumb-sep { flex: none; color: var(--text-3); display: grid; place-items: center; }
 .crumb-sep svg { width: 14px; height: 14px; }
 
