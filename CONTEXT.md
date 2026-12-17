@@ -38,6 +38,8 @@
 | `pickDownloadDir` | `{serverId, paths[]}` | 选目录后走事件 `downloadProgress`、`downloadDone` |
 | `localInfo` | | `{granted, root, total, free}`（total/free 为共享存储字节数） |
 | `localRequestAccess` | | 跳到系统授权页（11+ “所有文件访问”设置页；≤10 运行时权限弹窗），授权返回后走事件 `localAccess {granted, root}` |
+| `checkUpdate` | `{includePrerelease}` | `{current, updateAvailable, latest: {version, name, url, prerelease, publishedAt} \| null}`；读取 GitHub releases Atom feed（`releases.atom`，避开未登录 API 限流）；预发布按标签含 `-` 识别 |
+| `openUrl` | `{url}` | `{}`（仅 http/https，交系统浏览器打开；用于「前往下载」） |
 
 本机存储用 `serverId: "local"` 复用 `list/mkdir/move/copy/delete`；预览直链 `/raw/local/<路径>`。`onResume` 也会发 `localAccess` 事件。
 
@@ -62,6 +64,7 @@
 - TIFF 预览（alpha.4）：`mimeOf` 把 `tif/tiff` 映射为 `image/tiff`；`/raw/` 对 TIFF（本机与 WebDAV）整体读入（≤128 MB）→ `TiffDecoder` → `Bitmap` → JPEG 85% 返回给页面；解码结果超过 400 万像素自动隔行抽样；前端图片类型加入 `tif/tiff`。alpha.6 补上 CCITT 传真（RLE / G3 T.4 / G4 T.6）、tile 分块、CMYK、fill order 2；仍不支持 JPEG 压缩、BigTIFF、分离通道、YCbCr、方向标记与透明通道；文件 >128 MB 或 OOM 返回对应中文原因（“文件过大（超过 128 MB）”/“图片过大，内存不足”）；解码失败返回 415，正文为 ≤80 字中文原因，前端 `img.onerror` 再取该正文并在降级页显示“无法预览：<原因>”，取不到时退回通用文案（alpha.7 已含此逻辑与原生 415 正文）
 - 品牌与界面（alpha.6）：自适应图标（`gridtray.xml` → `gridtray_bg` 纯色 `#FFC629`、`gridtray_fg` 白色三层抽屉 54×54）；App 内 logo 同步换三层抽屉；主题从暖棕改为亮黄（`--accent #ffc629` 配深色字 `--on-accent`，新增 `--accent-fg` 作为浅底上的强调文字/图标色）；`docs/design/mockup.html` 与 `ui-spec.md` 已同步
 - 面包屑紧凑化（alpha.5）：栏高 48→44、胶囊视觉 44→32（`::before` 画 32px 胶囊，按钮仍 44px 触控）、左右内边距 10→8、项间距 2→0；列表页与移动/复制 picker 共用样式
+- 检查更新（alpha.9）：设置 → 更新；「更新通道」分 正式版（默认，仅无 `-` 后缀的标签）/ 含预发布（alpha/beta 等），选择存 `gridtray.prefs`；结果内联显示：发现新版本 → 「前往下载」经 `openUrl` 打开系统浏览器到发布页；无正式版时提示“暂无正式版发布”；离线/服务器错误显示原因。`UpdateChecker.java` 纯 Java 做 semver 比较与筛选（`v` 前缀、数字段、缺失补丁号、预发布排序），可在桌面 JVM 跑 `dev/UpdateCheckerTest.java`
 - 未实现（有意）：信任自签名证书开关（后端不支持 TLS 自定义信任，安全敏感）；预览自定义播放控件（用原生 controls）；面包屑栏 44px、胶囊视觉 32px（按钮触控区 44×44，设计为 40/32，为满足 ≥44px 触控区）；缩略图缓存/虚拟列表/手动主题切换
 
 ## 验证记录
@@ -71,6 +74,7 @@
 - TIFF 解码自检 `dev/TiffDecoderTest.java`（208 项断言）：JDK ImageIO 写的 LZW / ZLib / Deflate / PackBits / CCITT RLE / G3 T.4 / G4 T.6 文件（含非 8 倍数宽度、长行距、全白全黑行、201×77 双色传真、1800 宽长行）、300×300 噪声图（LZW 表满与 ClearCode）、手工构造的文件（大小端、1-bit 双色两种光度、8/16-bit 灰度、调色板、RGBA、多 strip、tile 分块、CMYK、预测器 2 + zlib/裸 deflate）、大图降采样、非法文件/JPEG/缺 tile 长度/非双色传真拒绝；另用 macOS `tiffutil` 生成的 LZW+预测器文件与 `sips` 渲染结果逐像素比对一致（JDK ImageIO 读 tiffutil 文件有 29 像素偏差，sips 与我们的结果一致）；用 libtiff 4.7.2 `tiffcp` 生成一批变体（G3 1D/2D/填充位/strip/tile/lsb/1800 宽、G4 strip/多 strip/tile/lsb/大端/光度 1/1800 宽、tile PackBits）与 `sips` 逐像素比对一致（tile LZW 变体 `sips` 无法转换，仅自检）。模拟器（API 35）实测 alpha.7（sha256 `f859076e…`）本机与 WebDAV 真实文件：`照片/扫描件.tif`（1000×1400 CCITT G4 中文扫描件）1000×1400 正常显示、`照片/彩页.tif`（tile LZW 640×480）正常、`照片/坏压缩.tif`（JPEG 压缩 7）显示“无法预览：不支持的 TIFF 压缩方式（7）”、140 MB 文件显示“无法预览：文件过大（超过 128 MB）”，本机 ZIP 压缩 tile 正常，无 FATAL。注意：TIFF CCITT RLE（压缩 2）每行字节对齐且不带 EOL（JDK 与 `sips` 均如此）；传真“白”始终对应采样位 0，由光度标记决定显示黑白。
 - 本机存储模拟器验证（API 35，`-gpu host`）：全新安装显示欢迎页（浏览本机存储 / 添加 WebDAV 服务器）；点“浏览本机存储”跳到系统“所有文件访问”授权页，开启后返回自动进入内部存储并列出真实目录（15 项）；进入 Download 预览 `gt-hello.txt`（`/raw/local/`）正常；FAB 新建文件夹、重命名、复制到子目录、删除均落到真实文件系统；强杀重启后直接打开内部存储、不再弹授权；存储位置弹层显示本机存储 + 管理服务器 + 添加服务器；logcat 无 FATAL。未验证：API 26–29 旧版权限流程、拒绝授权后的回退提示、大文件/大量文件、真机。
 - 已知修复：v0.1.0-alpha.1 启动即闪退——`CredentialStore` 原先在 `MainActivity` 字段初始化阶段（Activity 未 attach，Context 为空）调用 `getSharedPreferences` 触发 NPE；已移到 `onCreate` 中创建。alpha.2 起修复。
+- 检查更新自检 `dev/UpdateCheckerTest.java`（20 项断言）：版本比较（v 前缀、数字段、缺失补丁号、稳定版 > 同号预发布、alpha.10 > alpha.9、beta > alpha、rc > beta、build 元数据忽略）、预发布标签识别（`v0.1.0-alpha.8` 是、`v0.1.0` 否、`+build-1` 否）、筛选（仅正式版忽略预发布标签即使 prerelease 标志为 false、含预发布取最高）。模拟器（API 35）实测 alpha.9：正式版通道 → “暂无正式版发布”；含预发布通道 → 实网读取 GitHub Atom，显示“已是最新版本 当前版本 v0.1.0-alpha.9”；用临时低版本号（alpha.7）构建 → 显示“发现新版本 v0.1.0-alpha.8（WebDAV 保留底部栏 · 预发布版）”+「前往下载」，点击后系统浏览器打开发布页；飞行模式 → “检查更新失败 无法连接更新服务器，请检查网络”；通道选择写入 `gridtray.prefs`。未验证：真机 GitHub 连通性（部分网络可能无法访问 github.com）、GitHub 未登录浏览器访问频控（Atom feed 非 API，正常手动检查不受 60 次/小时 API 限额影响）。
 - 未验证风险：真机 WebView 版本兼容（JS/CSS）、SAF 上传下载、真实 WebDAV 服务器（MOVE/COPY/Digest/重定向/中文路径/证书错误）、大文件与弱网表现、振动。模拟器 `-gpu swiftshader_indirect` 下关闭预览后出现局部残影，切换 `-gpu host` 不再复现，判断为模拟器渲染问题，真机待观察。
 
 ## 环境

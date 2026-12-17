@@ -80,6 +80,13 @@
           return row;
         }
         case 'serverDelete': servers = servers.filter(s => s.id !== params.id); return {};
+        case 'checkUpdate': {
+          const latest = params.includePrerelease
+            ? { version: 'v0.1.0-alpha.9', name: '预发布示例', url: 'https://github.com/rayyu999/gridtray/releases', prerelease: true, publishedAt: '' }
+            : { version: 'v0.1.0', name: '正式版示例', url: 'https://github.com/rayyu999/gridtray/releases', prerelease: false, publishedAt: '' };
+          return { current: '0.1.0-alpha.8', updateAvailable: true, latest };
+        }
+        case 'openUrl': return {};
         case 'list': return entriesAt(params.path);
         case 'mkdir': {
           const list = tree[String(params.path).replace(/^\/+|\/+$/g, '').split('/').slice(0, -1).join('/')] || tree[''];

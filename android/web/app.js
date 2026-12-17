@@ -102,6 +102,8 @@
     sortKey: prefs.sortKey || 'name',
     sortDir: prefs.sortDir === -1 ? -1 : 1,
     layout: prefs.layout === 'grid' ? 'grid' : 'list',
+    prerelease: !!prefs.prerelease,
+    update: null,
     selected: new Set(),
     selecting: false,
     preview: null,
@@ -111,7 +113,7 @@
     scrollTop: 0,
   };
   function savePrefs() {
-    try { localStorage.setItem('gridtray.prefs', JSON.stringify({ sortKey: state.sortKey, sortDir: state.sortDir, layout: state.layout })); } catch (e) { }
+    try { localStorage.setItem('gridtray.prefs', JSON.stringify({ sortKey: state.sortKey, sortDir: state.sortDir, layout: state.layout, prerelease: state.prerelease })); } catch (e) { }
   }
   let previewToken = 0;
 
@@ -216,6 +218,17 @@
           </div>
           <button class="set-row" data-action="open-sort"><span>默认排序</span><span class="set-val">${sortLabel}${ICON.chevronRight}</span></button>
         </div>
+        <div class="home-h">更新</div>
+        <div class="set-group">
+          <button class="set-row" data-action="check-update"><span>检查更新</span><span class="set-val">${state.update && state.update.busy ? `<span class="spin">${ICON.spinner}</span>` : ICON.chevronRight}</span></button>
+          <div class="set-row"><span>更新通道</span>
+            <div class="seg seg-inline">
+              <button class="${!state.prerelease ? 'sel' : ''}" data-action="set-prerelease" data-val="0">正式版</button>
+              <button class="${state.prerelease ? 'sel' : ''}" data-action="set-prerelease" data-val="1">含预发布</button>
+            </div>
+          </div>
+        </div>
+        ${updateResultHtml()}
         <div class="home-h">关于</div>
         <div class="set-group about">
           <span class="about-mark">${ICON.logo}</span>
@@ -224,6 +237,40 @@
       </main>
       ${tabbarHtml('settings')}
     </div>`;
+  }
+
+  function updateResultHtml() {
+    const u = state.update;
+    if (!u || u.busy) return '';
+    if (u.error) return `<div class="result bad update-res" role="status">${ICON.warn}<div><b>检查更新失败</b><span>${esc(u.error)}</span></div></div>`;
+    const r = u.res || {}, cur = r.current ? 'v' + r.current : '', l = r.latest;
+    if (l && r.updateAvailable) {
+      let nm = l.name || '';
+      if (nm.indexOf(l.version) === 0) nm = nm.slice(l.version.length).trim();
+      const tag = l.prerelease ? (nm ? ' · 预发布版' : '预发布版') : '';
+      return `<div class="result busy update-res" role="status">${ICON.check}<div><b>发现新版本 ${esc(l.version)}</b>${nm || tag ? `<span>${esc(nm)}${tag}</span>` : ''}</div></div>
+        <button class="btn primary update-btn" data-action="open-update">${ICON.download}<span>前往下载</span></button>`;
+    }
+    if (!l) {
+      return `<div class="result update-res" role="status">${ICON.check}<div><b>${state.prerelease ? '暂无发布版本' : '暂无正式版发布'}</b><span>当前版本 ${esc(cur)}${state.prerelease ? '' : '，可切换到「含预发布」检查预发布版本'}</span></div></div>`;
+    }
+    return `<div class="result ok update-res" role="status">${ICON.check}<div><b>已是最新版本</b><span>当前版本 ${esc(cur)}</span></div></div>`;
+  }
+
+  async function checkUpdate() {
+    if (state.update && state.update.busy) return;
+    const pre = state.prerelease;
+    state.update = { busy: true };
+    render();
+    try {
+      const res = await api.call('checkUpdate', { includePrerelease: pre });
+      if (state.prerelease !== pre) return;
+      state.update = { res };
+    } catch (e) {
+      if (state.prerelease !== pre) return;
+      state.update = { error: e.message || '检查更新失败' };
+    }
+    if (state.view === 'settings') render();
   }
 
   function renderEditor() {
@@ -985,10 +1032,21 @@
       case 'tab-settings':
         if (state.view !== 'settings') {
           state.view = 'settings'; state.server = null; state.entries = []; state.scrollTop = 0;
-          state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null;
+          state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null; state.update = null;
           render();
         }
         break;
+      case 'set-prerelease':
+        state.prerelease = el.dataset.val === '1';
+        state.update = null;
+        savePrefs(); render();
+        break;
+      case 'check-update': checkUpdate(); break;
+      case 'open-update': {
+        const l = state.update && state.update.res && state.update.res.latest;
+        if (l && l.url) api.call('openUrl', { url: l.url }).catch(err => toast(err.message || '无法打开浏览器', 'error'));
+        break;
+      }
       case 'set-layout': state.layout = el.dataset.layout === 'grid' ? 'grid' : 'list'; savePrefs(); render(); break;
       case 'open-local': openLocal(); break;
       case 'open-server': { const s = state.servers.find(x => x.id === el.dataset.id); if (s) { state.sheet = null; state.dialog = null; connectServer(s); } break; }

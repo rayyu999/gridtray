@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.util.Xml;
 import android.view.View;
 import android.view.WindowInsets;
 import android.webkit.WebMessage;
@@ -25,6 +26,7 @@ import android.widget.FrameLayout;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.xmlpull.v1.XmlPullParser;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -34,6 +36,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,6 +57,8 @@ public final class MainActivity extends Activity {
         + "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-src 'none'; form-action 'none'";
     private static final int MAX_TEXT_BYTES = 256 * 1024;
     private static final long MAX_TIFF_BYTES = 128L * 1024 * 1024;
+    // Atom feed avoids the 60/hour unauthenticated GitHub API rate limit; prereleases are recognized by their semver tag suffix.
+    private static final String RELEASES_URL = "https://github.com/rayyu999/gridtray/releases.atom";
     private static final int REQ_UPLOAD = 1, REQ_DOWNLOAD_DIR = 2;
 
     private final ExecutorService net = Executors.newFixedThreadPool(4);
@@ -390,6 +397,7 @@ public final class MainActivity extends Activity {
             if ("pickDownloadDir".equals(action)) { startDownloadPicker(msg, rid); return; }
             if ("localInfo".equals(action)) { reply(rid, LocalStore.info(this)); return; }
             if ("localRequestAccess".equals(action)) { LocalStore.request(this); reply(rid, LocalStore.info(this)); return; }
+            if ("openUrl".equals(action)) { openUrl(msg.optString("url"), rid); return; }
             final String frid = rid;
             net.execute(() -> handleWorker(action, msg, frid));
         } catch (Exception e) {
@@ -474,11 +482,112 @@ public final class MainActivity extends Activity {
                     reply(rid, CredentialStore.json("failed", failed));
                     break;
                 }
+                case "checkUpdate":
+                    reply(rid, checkUpdate(msg.optBoolean("includePrerelease", false)));
+                    break;
                 default:
                     fail(rid, "未知操作：" + action);
             }
         } catch (Exception e) {
             fail(rid, message(e));
+        }
+    }
+
+    private void openUrl(String url, String rid) {
+        if (url == null || !(url.startsWith("https://") || url.startsWith("http://"))) { fail(rid, "链接无效"); return; }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            reply(rid, CredentialStore.json());
+        } catch (Exception e) {
+            fail(rid, "无法打开浏览器");
+        }
+    }
+
+    private String appVersion() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { return ""; }
+    }
+
+    private JSONObject checkUpdate(boolean includePrereleases) throws IOException {
+        List<UpdateChecker.Release> releases = parseReleases(fetchText(RELEASES_URL));
+        UpdateChecker.Release latest = UpdateChecker.pickLatest(releases, includePrereleases);
+        String current = appVersion();
+        boolean available = latest != null && UpdateChecker.compareVersions(latest.version, current) > 0;
+        return CredentialStore.json("current", current, "updateAvailable", available,
+            "latest", latest == null ? JSONObject.NULL : CredentialStore.json(
+                "version", latest.version, "name", latest.name, "url", latest.url,
+                "prerelease", latest.prerelease || UpdateChecker.isPrereleaseTag(latest.version),
+                "publishedAt", latest.publishedAt));
+    }
+
+    private static List<UpdateChecker.Release> parseReleases(String xml) throws IOException {
+        List<UpdateChecker.Release> releases = new ArrayList<>();
+        try {
+            XmlPullParser p = Xml.newPullParser();
+            p.setInput(new StringReader(xml));
+            String title = null, url = null, updated = null;
+            for (int ev = p.getEventType(); ev != XmlPullParser.END_DOCUMENT; ev = p.next()) {
+                if (ev == XmlPullParser.START_TAG) {
+                    String name = p.getName();
+                    if ("entry".equals(name)) { title = null; url = null; updated = null; }
+                    else if ("title".equals(name)) title = p.nextText();
+                    else if ("link".equals(name)) {
+                        if ("alternate".equals(p.getAttributeValue(null, "rel"))) url = p.getAttributeValue(null, "href");
+                    } else if ("updated".equals(name)) updated = p.nextText();
+                } else if (ev == XmlPullParser.END_TAG && "entry".equals(p.getName())) {
+                    String tag = tagOf(url);
+                    if (tag != null && !tag.isEmpty()) {
+                        releases.add(new UpdateChecker.Release(tag, title == null ? "" : title, url,
+                            UpdateChecker.isPrereleaseTag(tag), updated == null ? "" : updated));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            throw new IOException("更新信息格式错误");
+        }
+        return releases;
+    }
+
+    private static String tagOf(String url) {
+        if (url == null) return null;
+        String key = "/releases/tag/";
+        int i = url.indexOf(key);
+        if (i < 0) return null;
+        String tag = url.substring(i + key.length());
+        int q = tag.indexOf('?');
+        if (q >= 0) tag = tag.substring(0, q);
+        return Uri.decode(tag);
+    }
+
+    private static String fetchText(String url) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(10000);
+            c.setRequestProperty("Accept", "application/vnd.github+json");
+            c.setRequestProperty("User-Agent", "GridTray-Android");
+            int code = c.getResponseCode();
+            if (code != 200) {
+                if (code == 403 || code == 429) throw new IOException("更新服务器请求过于频繁，请稍后再试");
+                throw new IOException("更新服务器返回错误（HTTP " + code + "）");
+            }
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) != -1; ) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 2 * 1024 * 1024) throw new IOException("更新信息过大");
+                }
+                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            String m = e.getMessage();
+            if (m != null && (m.contains("更新") || m.contains("HTTP"))) throw e;
+            throw new IOException("无法连接更新服务器，请检查网络");
+        } finally {
+            c.disconnect();
         }
     }
 
