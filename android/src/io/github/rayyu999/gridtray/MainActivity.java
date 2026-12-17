@@ -5,6 +5,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -26,6 +27,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -47,6 +49,7 @@ public final class MainActivity extends Activity {
     private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         + "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-src 'none'; form-action 'none'";
     private static final int MAX_TEXT_BYTES = 256 * 1024;
+    private static final long MAX_TIFF_BYTES = 128L * 1024 * 1024;
     private static final int REQ_UPLOAD = 1, REQ_DOWNLOAD_DIR = 2;
 
     private final ExecutorService net = Executors.newFixedThreadPool(4);
@@ -150,6 +153,7 @@ public final class MainActivity extends Activity {
         String rel = "";
         for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
         String mime = mimeOf(rel);
+        if ("image/tiff".equals(mime)) return tiffRaw(dav.open(server, rel, null).body);
         boolean text = isText(mime);
         String range = header(request.getRequestHeaders(), "Range");
         WebDavStore.Stream s = dav.open(server, rel, text ? null : range);
@@ -176,6 +180,7 @@ public final class MainActivity extends Activity {
         File f = LocalStore.resolve(rel);
         if (!f.isFile()) return notFound();
         String mime = mimeOf(rel);
+        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f));
         boolean text = isText(mime);
         long length = f.length();
         Map<String, String> headers = new HashMap<>();
@@ -219,6 +224,32 @@ public final class MainActivity extends Activity {
         InputStream in = new FileInputStream(f);
         if (start > 0 && in.skip(start) != start) { in.close(); return notFound(); }
         return new WebResourceResponse(mime, null, status, reason, headers, new LimitedInputStream(in, len));
+    }
+
+    // Android and WebView cannot decode TIFF, so decode natively and hand the page a JPEG.
+    private WebResourceResponse tiffRaw(InputStream in) {
+        try (InputStream src = in) {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[65536];
+            long total = 0;
+            for (int n; (n = src.read(chunk)) != -1; ) {
+                total += n;
+                if (total > MAX_TIFF_BYTES) throw new IOException("文件过大");
+                buf.write(chunk, 0, n);
+            }
+            TiffDecoder.Image img = TiffDecoder.decode(buf.toByteArray());
+            Bitmap bmp = Bitmap.createBitmap(img.argb, img.width, img.height, Bitmap.Config.ARGB_8888);
+            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, jpeg);
+            bmp.recycle();
+            byte[] out = jpeg.toByteArray();
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Content-Length", String.valueOf(out.length));
+            headers.put("Cache-Control", "no-store");
+            return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
+        } catch (Exception e) {
+            return new WebResourceResponse("text/plain", "UTF-8", 415, "Unsupported Media Type", null, new ByteArrayInputStream(new byte[0]));
+        }
     }
 
     private static final class LimitedInputStream extends InputStream {
@@ -267,6 +298,7 @@ public final class MainActivity extends Activity {
             case "svg": return "image/svg+xml";
             case "heic": case "heif": return "image/heic";
             case "avif": return "image/avif";
+            case "tif": case "tiff": return "image/tiff";
             case "mp4": case "m4v": return "video/mp4";
             case "webm": return "video/webm";
             case "mkv": return "video/x-matroska";

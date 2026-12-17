@@ -44,7 +44,7 @@
   ICON.kind = { folder: ICON.folder, image: ICON.image, video: ICON.video, audio: ICON.audio, text: ICON.text, archive: ICON.archive, doc: ICON.doc, other: ICON.file };
   const KIND_LABEL = { folder: '文件夹', image: '图片', video: '视频', audio: '音频', text: '文本', archive: '压缩包', doc: '文档', other: '文件' };
   const EXT_KIND = {
-    image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif', 'avif'],
+    image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif', 'avif', 'tif', 'tiff'],
     video: ['mp4', 'm4v', 'webm', 'mkv', 'mov', '3gp', 'avi', 'ts'],
     audio: ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'],
     text: ['txt', 'md', 'log', 'json', 'xml', 'csv', 'js', 'ts', 'css', 'html', 'htm', 'java', 'py', 'sh', 'yml', 'yaml', 'ini', 'conf', 'toml', 'srt', 'm3u8'],
