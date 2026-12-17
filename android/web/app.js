@@ -113,6 +113,7 @@
     sortDir: prefs.sortDir === -1 ? -1 : 1,
     layout: prefs.layout === 'grid' ? 'grid' : 'list',
     prerelease: !!prefs.prerelease,
+    showHidden: !!prefs.showHidden,
     update: null,
     tagFilter: null,
     selected: new Set(),
@@ -124,7 +125,7 @@
     scrollTop: 0,
   };
   function savePrefs() {
-    try { localStorage.setItem('gridtray.prefs', JSON.stringify({ sortKey: state.sortKey, sortDir: state.sortDir, layout: state.layout, prerelease: state.prerelease })); } catch (e) { }
+    try { localStorage.setItem('gridtray.prefs', JSON.stringify({ sortKey: state.sortKey, sortDir: state.sortDir, layout: state.layout, prerelease: state.prerelease, showHidden: state.showHidden })); } catch (e) { }
   }
 
   // shortcut: favorites/tags live in WebView localStorage keyed by serverId|path; renames/moves go stale and clearing app data loses them — move to native storage if that matters.
@@ -264,6 +265,12 @@
             </div>
           </div>
           <button class="set-row" data-action="open-sort"><span>默认排序</span><span class="set-val">${sortLabel}${ICON.chevronRight}</span></button>
+          <div class="set-row"><span>隐藏文件</span>
+            <div class="seg seg-inline">
+              <button class="${state.showHidden ? '' : 'sel'}" data-action="set-show-hidden" data-val="0">隐藏</button>
+              <button class="${state.showHidden ? 'sel' : ''}" data-action="set-show-hidden" data-val="1">显示</button>
+            </div>
+          </div>
         </div>
         <div class="home-h">更新</div>
         <div class="set-group">
@@ -791,6 +798,8 @@
   }
 
   // ---- navigation & data ----
+  // Dot-prefixed names are hidden on Android/Linux/SMB shares; Windows hidden attributes are not exposed.
+  const visibleEntries = list => state.showHidden ? list : list.filter(e => !e.name.startsWith('.'));
   let listToken = 0;
   async function loadList() {
     const token = ++listToken;
@@ -800,7 +809,7 @@
     try {
       const entries = await api.call('list', { serverId: server.id, path });
       if (token !== listToken) return;
-      state.entries = entries || [];
+      state.entries = visibleEntries(entries || []);
     } catch (err) {
       if (token !== listToken) return;
       state.listError = err.message || '加载失败';
@@ -822,7 +831,7 @@
     try {
       const entries = await api.call('list', { serverId: state.server.id, path: state.path });
       if (token !== listToken || !state.server) return;
-      state.entries = entries || []; state.listError = ''; state.loadingList = false;
+      state.entries = visibleEntries(entries || []); state.listError = ''; state.loadingList = false;
       render();
       toast('已是最新');
     } catch (err) {
@@ -968,7 +977,7 @@
     try {
       const entries = await api.call('list', { serverId: state.server.id, path });
       if (token !== pickerToken || !state.picker) return;
-      pk.list = (entries || []).filter(e => e.folder).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+      pk.list = visibleEntries(entries || []).filter(e => e.folder).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
     } catch (err) {
       if (token !== pickerToken || !state.picker) return;
       pk.error = err.message || '加载失败';
@@ -1219,6 +1228,7 @@
         break;
       }
       case 'set-layout': state.layout = el.dataset.layout === 'grid' ? 'grid' : 'list'; savePrefs(); render(); break;
+      case 'set-show-hidden': state.showHidden = el.dataset.val === '1'; savePrefs(); render(); break;
       case 'open-favs': state.view = 'favs'; state.scrollTop = 0; state.sheet = null; state.dialog = null; render(); break;
       case 'open-tags': state.view = 'tags'; state.tagFilter = null; state.scrollTop = 0; state.sheet = null; state.dialog = null; render(); break;
       case 'open-tag': state.tagFilter = el.dataset.tag || null; state.scrollTop = 0; render(); break;
