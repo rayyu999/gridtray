@@ -163,12 +163,12 @@ public final class MainActivity extends Activity {
         for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
         String mime = mimeOf(rel);
         if ("image/tiff".equals(mime)) {
-            WebDavStore.Stream s = dav.open(server, rel, null);
+            WebDavStore.Stream s = openRemote(server, rel, null);
             return tiffRaw(s.body, parseLong(s.headers == null ? null : s.headers.get("content-length"), -1));
         }
         boolean text = isText(mime);
         String range = header(request.getRequestHeaders(), "Range");
-        WebDavStore.Stream s = dav.open(server, rel, text ? null : range);
+        WebDavStore.Stream s = openRemote(server, rel, text ? null : range);
         Map<String, String> headers = new HashMap<>();
         headers.put("Accept-Ranges", "bytes");
         headers.put("Cache-Control", "no-store");
@@ -407,8 +407,16 @@ public final class MainActivity extends Activity {
 
     private CredentialStore.Server server(JSONObject msg) throws IOException {
         CredentialStore.Server s = store.get(msg.optString("serverId"));
-        if (s == null) throw new IOException("服务器配置不存在，请重新添加");
+        if (s == null) throw new IOException("连接配置不存在，请重新添加");
         return s;
+    }
+
+    private static boolean isSmb(CredentialStore.Server s) {
+        return CredentialStore.TYPE_SMB.equals(s.type);
+    }
+
+    private WebDavStore.Stream openRemote(CredentialStore.Server s, String rel, String range) throws IOException {
+        return isSmb(s) ? SmbStore.open(s, rel, range) : dav.open(s, rel, range);
     }
 
     private CredentialStore.Server existing(JSONObject msg) {
@@ -424,7 +432,7 @@ public final class MainActivity extends Activity {
                     break;
                 case "serverTest": {
                     CredentialStore.Server s = CredentialStore.parseInput(msg, existing(msg));
-                    dav.listDir(s, "");
+                    if (isSmb(s)) SmbStore.test(s); else dav.listDir(s, "");
                     reply(rid, CredentialStore.json("ok", true));
                     break;
                 }
@@ -441,7 +449,7 @@ public final class MainActivity extends Activity {
                 case "list": {
                     if (isLocal(msg)) { reply(rid, LocalStore.list(this, msg.optString("path"))); break; }
                     CredentialStore.Server s = server(msg);
-                    List<RemoteEntry> entries = dav.listDir(s, msg.optString("path"));
+                    List<RemoteEntry> entries = isSmb(s) ? SmbStore.listDir(s, msg.optString("path")) : dav.listDir(s, msg.optString("path"));
                     JSONArray arr = new JSONArray();
                     for (RemoteEntry e : entries) {
                         arr.put(CredentialStore.json(
@@ -451,21 +459,39 @@ public final class MainActivity extends Activity {
                     reply(rid, arr);
                     break;
                 }
-                case "mkdir":
-                    if (isLocal(msg)) LocalStore.mkdir(this, msg.getString("path"));
-                    else dav.mkdir(server(msg), msg.getString("path"));
+                case "mkdir": {
+                    if (isLocal(msg)) {
+                        LocalStore.mkdir(this, msg.getString("path"));
+                    } else {
+                        CredentialStore.Server s = server(msg);
+                        if (isSmb(s)) SmbStore.mkdir(s, msg.getString("path"));
+                        else dav.mkdir(s, msg.getString("path"));
+                    }
                     reply(rid, CredentialStore.json());
                     break;
-                case "move":
-                    if (isLocal(msg)) LocalStore.move(this, msg.getString("from"), msg.getString("to"));
-                    else dav.move(server(msg), msg.getString("from"), msg.getString("to"));
+                }
+                case "move": {
+                    if (isLocal(msg)) {
+                        LocalStore.move(this, msg.getString("from"), msg.getString("to"));
+                    } else {
+                        CredentialStore.Server s = server(msg);
+                        if (isSmb(s)) SmbStore.move(s, msg.getString("from"), msg.getString("to"));
+                        else dav.move(s, msg.getString("from"), msg.getString("to"));
+                    }
                     reply(rid, CredentialStore.json());
                     break;
-                case "copy":
-                    if (isLocal(msg)) LocalStore.copy(this, msg.getString("from"), msg.getString("to"));
-                    else dav.copy(server(msg), msg.getString("from"), msg.getString("to"));
+                }
+                case "copy": {
+                    if (isLocal(msg)) {
+                        LocalStore.copy(this, msg.getString("from"), msg.getString("to"));
+                    } else {
+                        CredentialStore.Server s = server(msg);
+                        if (isSmb(s)) SmbStore.copy(s, msg.getString("from"), msg.getString("to"));
+                        else dav.copy(s, msg.getString("from"), msg.getString("to"));
+                    }
                     reply(rid, CredentialStore.json());
                     break;
+                }
                 case "delete": {
                     JSONArray paths = msg.getJSONArray("paths");
                     if (isLocal(msg)) {
@@ -476,8 +502,9 @@ public final class MainActivity extends Activity {
                     JSONArray failed = new JSONArray();
                     for (int i = 0; i < paths.length(); i++) {
                         String path = paths.getString(i);
-                        try { dav.delete(s, path); }
-                        catch (Exception e) { failed.put(CredentialStore.json("path", path, "error", message(e))); }
+                        try {
+                            if (isSmb(s)) SmbStore.delete(s, path); else dav.delete(s, path);
+                        } catch (Exception e) { failed.put(CredentialStore.json("path", path, "error", message(e))); }
                     }
                     reply(rid, CredentialStore.json("failed", failed));
                     break;
@@ -681,7 +708,7 @@ public final class MainActivity extends Activity {
         File tmpDir = new File(getCacheDir(), "upload");
         try {
             CredentialStore.Server srv = store.get(serverId);
-            if (srv == null) throw new IOException("服务器配置不存在，请重新添加");
+            if (srv == null) throw new IOException("连接配置不存在，请重新添加");
             if (!tmpDir.exists()) tmpDir.mkdirs();
             for (Uri uri : uris) {
                 if (closed) break;
@@ -695,8 +722,9 @@ public final class MainActivity extends Activity {
                         for (int n; (n = in.read(buf)) != -1; ) out.write(buf, 0, n);
                     }
                     final String fname = name;
-                    dav.upload(srv, RemoteEntry.join(dir, name), tmp,
-                        (done, total) -> event("uploadProgress", CredentialStore.json("name", fname, "sent", done, "total", total)));
+                    WebDavStore.Progress progress = (done, total) -> event("uploadProgress", CredentialStore.json("name", fname, "sent", done, "total", total));
+                    if (isSmb(srv)) SmbStore.upload(srv, RemoteEntry.join(dir, name), tmp, progress);
+                    else dav.upload(srv, RemoteEntry.join(dir, name), tmp, progress);
                     uploaded++;
                 } catch (Exception e) {
                     failed.put(CredentialStore.json("name", name, "error", message(e)));
@@ -715,7 +743,7 @@ public final class MainActivity extends Activity {
         JSONArray failed = new JSONArray();
         try {
             CredentialStore.Server srv = store.get(serverId);
-            if (srv == null) throw new IOException("服务器配置不存在，请重新添加");
+            if (srv == null) throw new IOException("连接配置不存在，请重新添加");
             Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
             for (String path : paths) {
                 String name = RemoteEntry.nameOf(path);
@@ -727,13 +755,15 @@ public final class MainActivity extends Activity {
                         if (out == null) throw new IOException("无法写入所选目录");
                         final String fname = name;
                         long[] last = {0};
-                        dav.download(srv, path, out, (done, total) -> {
+                        WebDavStore.Progress progress = (done, total) -> {
                             long now = System.currentTimeMillis();
                             if (done == total || now - last[0] >= 150) {
                                 last[0] = now;
                                 event("downloadProgress", CredentialStore.json("name", fname, "done", done, "total", total));
                             }
-                        });
+                        };
+                        if (isSmb(srv)) SmbStore.download(srv, path, out, progress);
+                        else dav.download(srv, path, out, progress);
                     }
                     saved++;
                 } catch (Exception e) {

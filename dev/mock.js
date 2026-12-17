@@ -10,7 +10,10 @@
     if (set) for (const fn of set) fn(Object.assign({ event }, data));
   };
 
-  let servers = [{ id: 's1', label: '家庭 NAS', baseUrl: 'https://nas.example.com/dav', username: 'me', hasPassword: true }];
+  let servers = [
+    { id: 's1', label: '家庭 NAS', baseUrl: 'https://nas.example.com/dav', username: 'me', hasPassword: true, type: 'webdav' },
+    { id: 's2', label: '共享', baseUrl: 'smb://192.168.1.10/share', username: 'me', hasPassword: true, type: 'smb' },
+  ];
   let tree = {
     '': [
       { name: '照片', folder: true, mtime: now - 86400000 * 3 },
@@ -39,7 +42,7 @@
     ],
     '下载': [],
   };
-  let newId = 2;
+  let newId = 3;
 
   const entriesAt = path => {
     const p = String(path || '').replace(/^\/+|\/+$/g, '');
@@ -68,13 +71,15 @@
         case 'localInfo': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
         case 'localRequestAccess': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
         case 'serverTest':
-          if (/fail|bad/i.test(params.baseUrl || '')) throw new Error('无法连接 WebDAV 服务器：连接被拒绝');
-          if (params.username === 'bad' || params.password === 'wrong') throw new Error('WebDAV 账号或密码错误，请检查凭据');
+          if (/fail|bad/i.test(params.baseUrl || '')) throw new Error(params.type === 'smb' ? '无法连接局域网共享：连接被拒绝' : '无法连接 WebDAV 服务器：连接被拒绝');
+          if (params.username === 'bad' || params.password === 'wrong') throw new Error((params.type === 'smb' ? 'SMB ' : 'WebDAV ') + '账号或密码错误，请检查凭据');
+          if (params.type === 'smb' && !/^(smb:\/\/|\\\\)/i.test(params.baseUrl || '')) throw new Error('SMB 地址格式不正确，应类似 smb://主机/共享名');
           return { ok: true };
         case 'serverSave': {
           const id = params.id || ('s' + newId++);
-          const label = (params.label || '').trim() || new URL(/^https?:/.test(params.baseUrl) ? params.baseUrl : 'https://' + params.baseUrl).host;
-          const row = { id, label, baseUrl: params.baseUrl, username: params.username || '', hasPassword: params.password !== undefined ? !!params.password : !!(servers.find(s => s.id === id) || {}).hasPassword };
+          const type = params.type || 'webdav';
+          const label = (params.label || '').trim() || (type === 'smb' ? (String(params.baseUrl || '').replace(/^smb:\/\/[^/]+\//i, '').split('/')[0] || 'SMB') : new URL(/^https?:/.test(params.baseUrl) ? params.baseUrl : 'https://' + params.baseUrl).host);
+          const row = { id, label, baseUrl: params.baseUrl, username: params.username || '', type, hasPassword: params.password !== undefined ? !!params.password : !!(servers.find(s => s.id === id) || {}).hasPassword };
           const i = servers.findIndex(s => s.id === id);
           if (i >= 0) servers[i] = row; else servers.push(row);
           return row;

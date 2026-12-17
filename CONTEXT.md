@@ -1,6 +1,6 @@
 # GridTray（格屉）· 项目上下文
 
-安卓文件管理器，管理本机存储与 WebDAV 远程文件。界面简洁、美观、易操作、高性能。
+安卓文件管理器，管理本机存储、WebDAV 与局域网 SMB 共享文件。界面简洁、美观、易操作、高性能。
 
 ## 关键决策
 - 名称：GridTray / 格屉。包名 `io.github.rayyu999.gridtray`。
@@ -10,12 +10,13 @@
 - UI/UX 设计委托给 `claudeAgent/minimax-cn/MiniMax-M4[1m]`（high），产出在 `docs/design/`。前端按设计稿实现。
 
 ## 目录
-- `android/` 安卓壳 + WebDAV 客户端（`src/io/github/rayyu999/gridtray/`）
+- `android/` 安卓壳 + WebDAV / SMB 客户端（`src/io/github/rayyu999/gridtray/`）
   - `MainActivity.java` WebView、WebMessagePort 桥、`/raw/` 预览流代理、SAF 文件选择
-  - `WebDavStore.java` 零依赖 RFC 4918 客户端（源自 photo-desk，补了 PUT/COPY/流式 GET/进度）
+  - `WebDavStore.java` 零依赖 RFC 4918 客户端（源自 photo-desk，补了 PUT/COPY/流式 GET/进度）；`Stream` 可由任意状态码/响应头/输入流构造，供 SMB 复用
+  - `SmbClient.java` 零依赖纯 Java SMB 2.0.2/2.1 客户端（无 Android import）：NEGOTIATE + SPNEGO/NTLMv2 SESSION_SETUP + TREE_CONNECT，可选 SMB 2.x HMAC-SHA256 签名（响应校验 + 服务器要求时请求签名），CREATE/QUERY_DIRECTORY/READ/WRITE/CLOSE/SET_INFO（rename、delete）；`listDir/open(Range)/download/upload/mkdir/move/copy/delete`；`SmbCrypto.java` 手写 MD4、HMAC-MD5/SHA-256、NTLMv2、SPNEGO DER；`SmbStore.java` 为 `CredentialStore.Server` 适配层，供 MainActivity 按 `server.type` 分发。桌面测试 `dev/SmbClientTest.java`（38 项单测 + 可连真实 SMB 服务器的 70 项集成检查）
   - `LocalStore.java` 本机存储（伪 serverId `local`，操作与 WebDAV 同形）：权限、列目录、mkdir/move/copy/delete，路径限制在共享存储根内
   - `TiffDecoder.java` 纯 Java 基线 TIFF 解码（无压缩 / LZW / CCITT RLE & Group 3/4 传真（`FaxDecoder.java`）/ PackBits / Deflate，预测器 2；strip 或 tile；1-bit 双色、8/16-bit 灰度、8-bit RGB/CMYK、调色板；fill order 1/2）；无 Android 依赖，可在桌面 JVM 测（`dev/TiffDecoderTest.java`）
-  - `CredentialStore.java` 服务器配置 + Keystore AES-GCM 加密密码（源自 photo-desk）
+  - `CredentialStore.java` 连接配置（`type`: `webdav` 默认 / `smb`；旧数据无 `type` 按 `webdav`）+ Keystore AES-GCM 加密密码（源自 photo-desk）
   - `RemoteEntry.java` 目录项与路径工具（源自 photo-desk）
   - `web/` 前端（`bridge.js`、`index.html`、`app.js`、`style.css`）
 - `docs/design/` UI 设计稿（`ui-spec.md`、`mockup.html`）
@@ -25,9 +26,9 @@
 
 | action | 参数 | 返回 data |
 |---|---|---|
-| `serversList` | | `[{id,label,baseUrl,username,hasPassword}]` |
-| `serverTest` | `{baseUrl, username, password?, id?}` | `{ok:true}`（失败走 error） |
-| `serverSave` | `{id?, label, baseUrl, username, password?}` | 同上单条 server |
+| `serversList` | | `[{id,label,baseUrl,username,hasPassword,type}]`（`type`: `webdav` \| `smb`） |
+| `serverTest` | `{type?, baseUrl, username, password?, id?}` | `{ok:true}`（失败走 error；`webdav` 列根目录，`smb` 连接并 TREE_CONNECT + 列根） |
+| `serverSave` | `{id?, type?, label, baseUrl, username, password?}` | 同上单条 server（未传 `type` 时编辑沿用原类型、新建为 `webdav`） |
 | `serverDelete` | `{id}` | `{}` |
 | `list` | `{serverId, path}` | `[{name, path, folder, size, mtime, etag}]` |
 | `mkdir` | `{serverId, path}` | `{}` |
@@ -41,9 +42,11 @@
 | `checkUpdate` | `{includePrerelease}` | `{current, updateAvailable, latest: {version, name, url, prerelease, publishedAt} \| null}`；读取 GitHub releases Atom feed（`releases.atom`，避开未登录 API 限流）；预发布按标签含 `-` 识别 |
 | `openUrl` | `{url}` | `{}`（仅 http/https，交系统浏览器打开；用于「前往下载」） |
 
-本机存储用 `serverId: "local"` 复用 `list/mkdir/move/copy/delete`；预览直链 `/raw/local/<路径>`。`onResume` 也会发 `localAccess` 事件。
+本机存储用 `serverId: "local"` 复用 `list/mkdir/move/copy/delete`；预览直链 `/raw/local/<路径>`。`onResume` 也会发 `localAccess` 事件。远程连接（`webdav`/`smb`）的所有 action 按 `server.type` 分发到 `WebDavStore`/`SmbStore`，前端 bridge 协议不变。
 
-启动进入首页（`view: "home"`）：本机存储卡片（用量条、已用/剩余/总量、点击进入或授权）+ WebDAV 服务器列表 + 添加服务器；不再直接进入内部存储。
+SMB 地址：`smb://host[:port]/share[/子目录]`、`\\host\share...`、`//host/share...`、`host/share`；规范化为 `smb://host[:port]/share[/子目录]`（默认 445 省略），默认显示名称取共享名。SMB 错误均为中文：账号/密码错误、共享不存在或无权访问、无法连接局域网共享（超时/拒绝/解析失败）、无权限、文件被占用、目标已存在、文件夹不为空、服务器不支持此操作。
+
+启动进入首页（`view: "home"`）：本机存储卡片（用量条、已用/剩余/总量、点击进入或授权）+「连接」列表（WebDAV 与局域网 SMB，卡片副行显示 `SMB · 主机/共享名` 或主机名，以及用户名）+「添加连接」；不再直接进入内部存储。全站文案统一称「连接」（不再只写 WebDAV 服务器）。
 底部浮动标签栏切换 首页 / 本机 / 设置（`view: "settings"`：默认视图列表/网格、默认排序、关于）；首页、设置、文件浏览（含本机子目录与 WebDAV 服务器，非本机时不点亮任何项）都显示标签栏；多选、预览、编辑器、picker 时隐藏；文件页 FAB 始终位于标签栏之上。
 
 预览直链：`https://gridtray.invalid/raw/<serverId>/<路径各段 encodeURIComponent 用 / 连接>[/ 目录]`，支持 `Range`（音视频拖动）。
@@ -65,6 +68,7 @@
 - 品牌与界面（alpha.6）：自适应图标（`gridtray.xml` → `gridtray_bg` 纯色 `#FFC629`、`gridtray_fg` 白色三层抽屉 54×54）；App 内 logo 同步换三层抽屉；主题从暖棕改为亮黄（`--accent #ffc629` 配深色字 `--on-accent`，新增 `--accent-fg` 作为浅底上的强调文字/图标色）；`docs/design/mockup.html` 与 `ui-spec.md` 已同步
 - 面包屑紧凑化（alpha.5）：栏高 48→44、胶囊视觉 44→32（`::before` 画 32px 胶囊，按钮仍 44px 触控）、左右内边距 10→8、项间距 2→0；列表页与移动/复制 picker 共用样式
 - 收藏与标签（alpha.10）：首页本机存储卡片下两个快捷入口「收藏」「标签」（显示数量）；收藏列表可点开（文件夹直接进入、文件跳到所在目录并打开预览）或点星标移除；标签列表按标签分组，点进去可看项目或点 × 移除该标签。入口：预览页顶部星标 + 标签按钮（标题副行显示 `#标签`）；长按多选操作栏加「收藏」（批量切换）与「标签」（仅选 1 项时可用，打开标签编辑弹层：已有标签 chips 可点选/取消，输入框新增多个标签，逗号/空格分隔，单个 ≤20 字、每个项目 ≤20 个标签）。数据存 `localStorage['gridtray.library']`：`favs[serverId|path]`、`tags[serverId|path] = {serverId, path, name, folder, tags[]}`；前端实现，无需原生桥改动。已知限制：按路径记录，重命名/移动后收藏与标签失效；服务器删除后条目仍在、点开提示服务器已不存在；清应用数据会丢失；无跨设备同步。
+- 局域网连接 / 统一「连接」（alpha.11）：首页、编辑器、弹层、删除确认、toast 与关于页统一用「连接」；添加/编辑连接顶部有「连接类型」切换（WebDAV / 局域网共享 (SMB)），切换类型保留已填草稿（含密码）；SMB 地址字段为「共享地址」、用户名提示「留空则匿名或来宾访问」「域账号可写作 域\用户名」、显示名称默认共享名；`hostOf` 支持 `smb://` 展示主机+共享路径；`connectionError` 识别 SMB 凭据/连接错误。后端见 `SmbClient/SmbCrypto/SmbStore`，未引入第三方 jar；仅实现 SMB 2.0.2/2.1（不支持 SMB3.x 的 KDF/加密，不提供 SMB1），NTLMv2 或 guest，签名可选/按服务器要求启用；copy 无服务器端复制（流式递归），上传截断覆盖、移动不覆盖。
 - 检查更新（alpha.9）：设置 → 更新；「更新通道」分 正式版（默认，仅无 `-` 后缀的标签）/ 含预发布（alpha/beta 等），选择存 `gridtray.prefs`；结果内联显示：发现新版本 → 「前往下载」经 `openUrl` 打开系统浏览器到发布页；无正式版时提示“暂无正式版发布”；离线/服务器错误显示原因。`UpdateChecker.java` 纯 Java 做 semver 比较与筛选（`v` 前缀、数字段、缺失补丁号、预发布排序），可在桌面 JVM 跑 `dev/UpdateCheckerTest.java`
 - 未实现（有意）：信任自签名证书开关（后端不支持 TLS 自定义信任，安全敏感）；预览自定义播放控件（用原生 controls）；面包屑栏 44px、胶囊视觉 32px（按钮触控区 44×44，设计为 40/32，为满足 ≥44px 触控区）；缩略图缓存/虚拟列表/手动主题切换
 
@@ -77,6 +81,7 @@
 - 已知修复：v0.1.0-alpha.1 启动即闪退——`CredentialStore` 原先在 `MainActivity` 字段初始化阶段（Activity 未 attach，Context 为空）调用 `getSharedPreferences` 触发 NPE；已移到 `onCreate` 中创建。alpha.2 起修复。
 - 检查更新自检 `dev/UpdateCheckerTest.java`（20 项断言）：版本比较（v 前缀、数字段、缺失补丁号、稳定版 > 同号预发布、alpha.10 > alpha.9、beta > alpha、rc > beta、build 元数据忽略）、预发布标签识别（`v0.1.0-alpha.8` 是、`v0.1.0` 否、`+build-1` 否）、筛选（仅正式版忽略预发布标签即使 prerelease 标志为 false、含预发布取最高）。模拟器（API 35）实测 alpha.9：正式版通道 → “暂无正式版发布”；含预发布通道 → 实网读取 GitHub Atom，显示“已是最新版本 当前版本 v0.1.0-alpha.9”；用临时低版本号（alpha.7）构建 → 显示“发现新版本 v0.1.0-alpha.8（WebDAV 保留底部栏 · 预发布版）”+「前往下载」，点击后系统浏览器打开发布页；飞行模式 → “检查更新失败 无法连接更新服务器，请检查网络”；通道选择写入 `gridtray.prefs`。未验证：真机 GitHub 连通性（部分网络可能无法访问 github.com）、GitHub 未登录浏览器访问频控（Atom feed 非 API，正常手动检查不受 60 次/小时 API 限额影响）。
 - 收藏与标签模拟器验证（API 35，alpha.10 实装）：本机 `Download` 下文本文件预览页点星标收藏、输入 `工作, 重要 #工作` 保存为 `#工作 #重要`（自动去重、去 `#`）；长按多选 1 项/2 项检查操作栏：收藏批量添加与取消、「标签」在 2 项时禁用；长按收藏文件夹、在弹层点选已有标签 + 输入新标签可保存；首页计数随之更新，收藏列表点文件夹可进入 Download（底部栏保留）；标签列表显示计数，进入某标签后可点 × 移除该标签（标签无人使用后从列表消失）；强杀重启后收藏、标签与选中状态持久化；无 JS 异常。注：CDP `Page.captureScreenshot` 对 `#toast-root` 的合成层截图形变窄，实际设备 `screencap` 像素测量约 251px 正常（非界面缺陷）。
+- SMB 自检与验证（alpha.11）：`dev/SmbClientTest.java` 桌面 JVM — 38 项单测（MD4、NT hash、RFC 4231 HMAC-SHA256、impacket 生成的 NTLMv2 固定向量、Type2 解析、SPNEGO DER、FILETIME、SMB URL 解析/拒绝非法输入）+ 70 项集成检查（连 impacket `smbserver.py` 真实协议对端，凭据模式/无认证来宾模式/强制签名包装三种服务端均通过：mkdir 冲突、上传 200 KB 与 0 字节与中文空格名、覆盖截断、列目录、move/重命名/拒绝覆盖、copy 文件/递归目录/拒绝覆盖、open 全量/各种 Range/416/空文件、download、baseUrl 子目录、错误映射、递归删除；强制签名模式 impacket 侧独立校验入站请求签名 305 次全部 OK 且客户端校验全部响应签名；错误密码/坏共享/拒绝连接中文提示）。模拟器（API 35，alpha.11 APK）实测：首页显示「连接」「还没有添加连接」；添加 SMB 连接（10.0.2.2:4450 映射宿主机 impacket）→ 测试连接成功 → 保存；卡片显示 `SMB · 10.0.2.2:4450/emu · testuser`；浏览目录、文本预览、图片预览（/raw 流式）、新建文件夹、bridge 走 copy/move/delete 递归、错误密码显示「认证失败 / SMB 账号或密码错误，请检查凭据」、坏共享显示「连接失败 / 共享不存在或无权访问：nope」、拒绝连接提示、非法地址与空地址校验、编辑连接草稿保留与重试、已有 WebDAV 连接（真实 HTTP 测试服务）列目录/文本/TIFF 预览无回归、强杀重启后连接与密码仍可用；logcat 无 FATAL。未在模拟器验证：SAF 上传/下载（桌面集成已覆盖底层流）、真实 Windows/Samba/NAS 服务器、SMB 3.x 服务器、超过 64 KB 单目录（QUERY_DIRECTORY 分页 STATUS_BUFFER_OVERFLOW）。
 - 未验证风险：真机 WebView 版本兼容（JS/CSS）、SAF 上传下载、真实 WebDAV 服务器（MOVE/COPY/Digest/重定向/中文路径/证书错误）、大文件与弱网表现、振动。模拟器 `-gpu swiftshader_indirect` 下关闭预览后出现局部残影，切换 `-gpu host` 不再复现，判断为模拟器渲染问题，真机待观察。
 
 ## 环境
@@ -86,7 +91,7 @@
 ## 原型范围裁剪（v0.1）
 - 本机存储只做基础管理（共享存储根 `Environment.getExternalStorageDirectory()`）；不做 SAF 目录选择、外置 SD、本机 ↔ WebDAV 互传（本机隐藏上传/下载）。
 - 权限用 `MANAGE_EXTERNAL_STORAGE`（侧载原型；上架 Play 需改用 SAF）。Android 10 及以下走旧版 `READ/WRITE_EXTERNAL_STORAGE` + `requestLegacyExternalStorage`。
-- 不做 SMB、多账号同步。
+- SMB 仅做 v0.1 基本局域网共享：SMB 2.0.2/2.1 NTLMv2（含 `域\用户名`）或 guest，不做 SMB1、SMB 3.x 协商/加密、NTLMv1、Kerberos、DFS、服务器端 copy、符号链接/备用数据流、多账号同步。
 - 网格缩略图直接用原图直链（懒加载），本地缩略图缓存留给 M2。
 - 上传/下载在 Activity 存活期内的线程池执行，不加前台服务。
 - `android/web/index.html` 的 CSP meta 与 `MainActivity.CSP` 保持一致（meta 多 `connect-src data:` 供浏览器 mock 用；原生响应头更严格）。内联脚本禁止，样式仅允许 inline style 属性。

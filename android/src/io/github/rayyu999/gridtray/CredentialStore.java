@@ -24,11 +24,13 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * Persists WebDAV server configurations in SharedPreferences with passwords
+ * Persists connection configurations (WebDAV / SMB) in SharedPreferences with passwords
  * encrypted by an AndroidKeyStore AES-256-GCM key. Never exposes plaintext
  * secrets to the WebView. Adapted from photo-desk's CredentialStore.
  */
 final class CredentialStore {
+    static final String TYPE_WEBDAV = "webdav";
+    static final String TYPE_SMB = "smb";
     private static final String PREFS = "servers";
     private static final String KEY_LIST = "list";
     private static final String KEY_ALIAS = "gridtray_servers_v1";
@@ -40,13 +42,15 @@ final class CredentialStore {
         final String baseUrl;
         final String username;
         final String password;
+        final String type;
 
-        Server(String id, String label, String baseUrl, String username, String password) {
+        Server(String id, String label, String baseUrl, String username, String password, String type) {
             this.id = id;
             this.label = label;
             this.baseUrl = baseUrl;
             this.username = username == null ? "" : username;
             this.password = password == null ? "" : password;
+            this.type = type == null || type.isEmpty() ? TYPE_WEBDAV : type;
         }
 
         JSONObject publicJson() {
@@ -55,7 +59,8 @@ final class CredentialStore {
                 "label", label,
                 "baseUrl", baseUrl,
                 "username", username,
-                "hasPassword", !password.isEmpty()
+                "hasPassword", !password.isEmpty(),
+                "type", type
             );
         }
     }
@@ -140,7 +145,8 @@ final class CredentialStore {
             o.optString("label"),
             o.optString("baseUrl"),
             o.optString("username"),
-            pass
+            pass,
+            o.optString("type", TYPE_WEBDAV)
         );
     }
 
@@ -204,9 +210,14 @@ final class CredentialStore {
         } else {
             password = "";
         }
-        String baseUrl = normalizeWebDavUrl(input.optString("baseUrl"));
-        if (label.isEmpty()) label = java.net.URI.create(baseUrl).getHost();
-        return new Server(id, label, baseUrl, username, password);
+        String type = input.optString("type", "");
+        if (type.isEmpty()) type = existing != null ? existing.type : TYPE_WEBDAV;
+        if (!TYPE_WEBDAV.equals(type) && !TYPE_SMB.equals(type)) throw new IOException("不支持的连接类型");
+        String baseUrl = TYPE_SMB.equals(type)
+            ? SmbClient.normalizeUrl(input.optString("baseUrl"))
+            : normalizeWebDavUrl(input.optString("baseUrl"));
+        if (label.isEmpty()) label = TYPE_SMB.equals(type) ? SmbClient.defaultLabel(baseUrl) : java.net.URI.create(baseUrl).getHost();
+        return new Server(id, label, baseUrl, username, password, type);
     }
 
     synchronized Server save(Server server) throws Exception {
@@ -216,7 +227,8 @@ final class CredentialStore {
             "label", server.label,
             "baseUrl", server.baseUrl,
             "username", server.username,
-            "encPassword", encrypt(server.password)
+            "encPassword", encrypt(server.password),
+            "type", server.type
         );
         map.put(server.id, row);
         saveRaw(map);

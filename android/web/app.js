@@ -68,7 +68,14 @@
   const joinPath = (a, b) => { a = normRel(a); b = normRel(b); return a && b ? a + '/' + b : a || b; };
   const parentPath = p => { p = normRel(p); const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
   const nameOf = p => { p = normRel(p); const i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1); };
-  const hostOf = url => { try { return new URL(/^https?:\/\//i.test(url) ? url : 'https://' + url).host; } catch (e) { return String(url || ''); } };
+  const hostOf = url => {
+    try {
+      const m = /^smb:\/\/([^/]+)(\/[^?#]*)?/i.exec(url || '');
+      if (m) return m[1] + (m[2] || '').replace(/\/+$/, '');
+      return new URL(/^https?:\/\//i.test(url) ? url : 'https://' + url).host;
+    } catch (e) { return String(url || ''); }
+  };
+  const hostLine = s => (s.type === 'smb' ? 'SMB · ' : '') + hostOf(s.baseUrl) + (s.username ? ' · ' + s.username : '');
   function fmtSize(n) {
     if (n == null || n < 0) return '';
     if (n < 1024) return n + ' B';
@@ -149,7 +156,7 @@
     Object.values(lib.tags).forEach(it => (it.tags || []).forEach(t => set.add(t)));
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
   }
-  const serverLabel = id => id === 'local' ? '本机存储' : ((state.servers.find(s => s.id === id) || {}).label || '服务器已删除');
+  const serverLabel = id => id === 'local' ? '本机存储' : ((state.servers.find(s => s.id === id) || {}).label || '连接已删除');
   let previewToken = 0;
 
   // ---- toast & transfer strip ----
@@ -220,14 +227,14 @@
       </div>`;
     const serverCards = state.servers.map(s => `<div class="server-card" data-action="open-server" data-id="${esc(s.id)}">
         <span class="server-ic">${ICON.server}</span>
-        <span class="server-main"><div class="server-name">${esc(s.label)}</div><div class="server-url">${esc(hostOf(s.baseUrl))}${s.username ? ' · ' + esc(s.username) : ''}</div></span>
-        <button class="icon-btn" data-action="server-menu" data-id="${esc(s.id)}" aria-label="服务器操作">${ICON.more}</button>
+        <span class="server-main"><div class="server-name">${esc(s.label)}</div><div class="server-url">${esc(hostLine(s))}</div></span>
+        <button class="icon-btn" data-action="server-menu" data-id="${esc(s.id)}" aria-label="连接操作">${ICON.more}</button>
       </div>`).join('');
     const favCount = Object.keys(lib.favs).length, tagCount = allTagNames().length;
     return `<div class="view tabbed">
       <header class="topbar">
         <div class="app-brand"><span class="brand-mark">${ICON.logo}</span><div><h1>GridTray</h1><p>格屉 · 文件管理</p></div></div>
-        <button class="icon-btn" data-action="add-server" aria-label="添加服务器">${ICON.plus}</button>
+        <button class="icon-btn" data-action="add-server" aria-label="添加连接">${ICON.plus}</button>
       </header>
       <main class="scroller home">
         ${storageCard}
@@ -235,9 +242,9 @@
           <button class="quick-card" data-action="open-favs"><span class="quick-ic">${ICON.starFill}</span><span><b>收藏</b><small>${favCount ? favCount + ' 项' : '还没有收藏'}</small></span></button>
           <button class="quick-card" data-action="open-tags"><span class="quick-ic">${ICON.tag}</span><span><b>标签</b><small>${tagCount ? tagCount + ' 个标签' : '还没有标签'}</small></span></button>
         </div>
-        <div class="home-h">WebDAV 服务器</div>
-        ${serverCards || '<p class="home-empty">还没有添加 WebDAV 服务器</p>'}
-        <button class="big-add" data-action="add-server">${ICON.plus}<span>添加 WebDAV 服务器</span></button>
+        <div class="home-h">连接</div>
+        ${serverCards || '<p class="home-empty">还没有添加连接</p>'}
+        <button class="big-add" data-action="add-server">${ICON.plus}<span>添加连接</span></button>
       </main>
       ${tabbarHtml('home')}
     </div>`;
@@ -272,7 +279,7 @@
         <div class="home-h">关于</div>
         <div class="set-group about">
           <span class="about-mark">${ICON.logo}</span>
-          <div><b>GridTray 格屉</b><small>本机存储与 WebDAV 文件管理 · 原型 v0.1</small></div>
+          <div><b>GridTray 格屉</b><small>本机存储与网络连接 · 原型 v0.1</small></div>
         </div>
       </main>
       ${tabbarHtml('settings')}
@@ -370,35 +377,43 @@
   function renderEditor() {
     const ed = state.editor;
     const isNew = !ed.id;
+    const smb = ed.type === 'smb';
     return `<div class="view">
       <header class="topbar">
         <button class="icon-btn" data-action="editor-cancel" aria-label="返回">${ICON.back}</button>
-        <div class="title"><div class="t1">${isNew ? '添加服务器' : '编辑服务器'}</div></div>
+        <div class="title"><div class="t1">${isNew ? '添加连接' : '编辑连接'}</div></div>
         <span style="width:44px"></span>
       </header>
       <main class="scroller" id="scroller">
         <form class="form" id="server-form" autocomplete="off" novalidate>
-          ${isNew ? `<div class="brand"><div class="logo">${ICON.logo}</div><div><b>GridTray 格屉</b><small>连接到你的 WebDAV 服务器</small></div></div>` : ''}
-          <label class="field"><span>服务器地址</span>
-            <input class="input" id="f-url" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://cloud.example.com/dav" value="${esc(ed.baseUrl)}">
-            <small>填写 WebDAV 根地址</small>
+          ${isNew ? `<div class="brand"><div class="logo">${ICON.logo}</div><div><b>GridTray 格屉</b><small>连接你的 WebDAV 或局域网共享</small></div></div>` : ''}
+          <div class="field"><span>连接类型</span>
+            <div class="seg seg-inline">
+              <button type="button" class="${smb ? '' : 'sel'}" data-action="set-conn-type" data-type="webdav">WebDAV</button>
+              <button type="button" class="${smb ? 'sel' : ''}" data-action="set-conn-type" data-type="smb">局域网共享 (SMB)</button>
+            </div>
+          </div>
+          <label class="field"><span>${smb ? '共享地址' : '服务器地址'}</span>
+            <input class="input" id="f-url" type="${smb ? 'text' : 'url'}" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${smb ? 'smb://192.168.1.10/share' : 'https://cloud.example.com/dav'}" value="${esc(ed.baseUrl)}">
+            <small>${smb ? '填写局域网共享地址，例如 smb://192.168.1.10/share 或 \\\\192.168.1.10\\share' : '填写 WebDAV 根地址'}</small>
           </label>
           <label class="field"><span>用户名</span>
-            <input class="input" id="f-user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(ed.username)}">
+            <input class="input" id="f-user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${smb ? '留空则匿名或来宾访问' : ''}" value="${esc(ed.username)}">
+            ${smb ? '<small>域账号可写作 域\\用户名</small>' : ''}
           </label>
           <div class="field"><label for="f-pass">密码</label>
-            <span class="pw"><input class="input" id="f-pass" type="password" autocomplete="new-password" placeholder="${ed.hasPassword ? '已保存，留空则不修改' : '可选'}"><button type="button" class="icon-btn" data-action="toggle-pass" aria-label="显示密码">${ICON.eye}</button></span>
+            <span class="pw"><input class="input" id="f-pass" type="password" autocomplete="new-password" placeholder="${ed.hasPassword ? '已保存，留空则不修改' : '可选'}" value="${esc(ed.passDraft || '')}"><button type="button" class="icon-btn" data-action="toggle-pass" aria-label="显示密码">${ICON.eye}</button></span>
           </div>
           <label class="field"><span>显示名称</span>
             <input class="input" id="f-label" type="text" value="${esc(ed.label)}" placeholder="例如 家庭 NAS">
-            <small>可选，默认使用主机名</small>
+            <small>${smb ? '可选，默认使用共享名' : '可选，默认使用主机名'}</small>
           </label>
           <div class="result" id="test-feedback" role="status"></div>
           <div class="row2">
             <button type="button" class="btn ghost" data-action="test-server">测试连接</button>
             <button type="submit" class="btn primary">${isNew ? '连接并保存' : '保存'}</button>
           </div>
-          ${ed.id ? `<div class="danger-zone"><button type="button" class="btn ghost-danger" data-action="server-delete-edit">${ICON.trash}<span>删除此服务器</span></button></div>` : ''}
+          ${ed.id ? `<div class="danger-zone"><button type="button" class="btn ghost-danger" data-action="server-delete-edit">${ICON.trash}<span>删除此连接</span></button></div>` : ''}
         </form>
       </main>
     </div>`;
@@ -462,7 +477,7 @@
           <button class="text-btn" data-action="select-all">${allSelected() ? '取消全选' : '全选'}</button>
         </header>`
       : `<header class="topbar files-bar">
-          <button class="icon-btn" data-action="server-sheet" aria-label="服务器">${ICON.server}</button>
+          <button class="icon-btn" data-action="server-sheet" aria-label="连接">${ICON.server}</button>
           <div class="title"><div class="t1">${esc(title)}</div><div class="t2">${esc(subtitle)}</div></div>
           <button class="icon-btn" data-action="open-sort" aria-label="排序">${ICON.sort}</button>
           <button class="icon-btn" data-action="toggle-layout" aria-label="切换视图">${state.layout === 'list' ? ICON.grid : ICON.list}</button>
@@ -572,26 +587,26 @@
       if (!s) return '';
       const local = isLocal();
       const others = local ? state.servers : state.servers.filter(x => x.id !== s.id);
-      const sub = local ? (state.localInfo.root || '内部存储') : (hostOf(s.baseUrl) + (s.username ? ' · ' + esc(s.username) : ''));
+      const sub = local ? (state.localInfo.root || '内部存储') : hostLine(s);
       inner = `<div class="sheet-handle"></div><div class="sheet-h">存储位置</div>
         <div class="acct"><span class="acct-ic">${local ? ICON.phone : ICON.server}</span><div><b>${esc(s.label)}</b><small>${esc(sub)}</small></div></div>
-        ${others.length ? `<div class="sheet-list">` + others.map(o => `<button class="opt" data-action="open-server" data-id="${esc(o.id)}">${ICON.server}<span class="grow"><b>${esc(o.label)}</b><small>${esc(hostOf(o.baseUrl))}${o.username ? ' · ' + esc(o.username) : ''}</small></span></button>`).join('') + `</div>` : ''}
+        ${others.length ? `<div class="sheet-list">` + others.map(o => `<button class="opt" data-action="open-server" data-id="${esc(o.id)}">${ICON.server}<span class="grow"><b>${esc(o.label)}</b><small>${esc(hostLine(o))}</small></span></button>`).join('') + `</div>` : ''}
         <div class="sheet-list">
           ${local ? '' : `<button class="opt big" data-action="open-local">${ICON.phone}<span class="grow"><b>本机存储</b></span></button>
-          <button class="opt big" data-action="edit-current-server">${ICON.edit}<span class="grow"><b>编辑此服务器</b></span></button>`}
-          <button class="opt big" data-action="all-servers">${ICON.server}<span class="grow"><b>管理服务器</b></span></button>
-          <button class="opt big" data-action="add-server">${ICON.plus}<span class="grow"><b>添加服务器</b></span></button>
+          <button class="opt big" data-action="edit-current-server">${ICON.edit}<span class="grow"><b>编辑此连接</b></span></button>`}
+          <button class="opt big" data-action="all-servers">${ICON.server}<span class="grow"><b>管理连接</b></span></button>
+          <button class="opt big" data-action="add-server">${ICON.plus}<span class="grow"><b>添加连接</b></span></button>
         </div>`;
     } else if (sheet.type === 'server') {
       const s = state.servers.find(x => x.id === sheet.id);
       if (!s) return '';
       inner = `<div class="sheet-handle"></div>
-        <div class="sheet-h">服务器</div>
+        <div class="sheet-h">连接</div>
         <div class="acct"><span class="acct-ic">${ICON.server}</span><div><b>${esc(s.label)}</b><small>${esc(s.baseUrl)}${s.username ? ' · ' + esc(s.username) : ''}</small></div></div>
         <div class="sheet-list">
           <button class="opt" data-action="open-server" data-id="${esc(s.id)}">${ICON.folder}<span class="grow">打开</span></button>
           <button class="opt" data-action="edit-server" data-id="${esc(s.id)}">${ICON.edit}<span class="grow">编辑</span></button>
-          <button class="opt danger" data-action="server-delete" data-id="${esc(s.id)}">${ICON.trash}<span class="grow">删除服务器</span></button>
+          <button class="opt danger" data-action="server-delete" data-id="${esc(s.id)}">${ICON.trash}<span class="grow">删除连接</span></button>
         </div>`;
     }
     return `<div class="overlay" data-action="overlay-close"><div class="sheet">${inner}</div></div>`;
@@ -622,7 +637,7 @@
         </div>`;
     } else if (d.type === 'server-delete') {
       inner = `<div class="sheet-handle"></div>
-        <div class="confirm"><div class="ill">${ICON.trash}</div><h3>删除服务器？</h3><p>将移除「${esc(d.label)}」和保存的密码，不会删除服务器上的文件。</p></div>
+        <div class="confirm"><div class="ill">${ICON.trash}</div><h3>删除连接？</h3><p>将移除「${esc(d.label)}」和保存的密码，不会删除远程或共享上的文件。</p></div>
         <div class="row2">
           <button class="btn ghost" data-action="dialog-cancel"${busy}>取消</button>
           <button class="btn danger" data-action="dialog-confirm"${busy}>删除</button>
@@ -771,7 +786,7 @@
         });
     } else if (pv.kind === 'video' || pv.kind === 'audio') {
       const m = document.getElementById('pv-media');
-      if (m) m.onerror = () => { pv.error = '无法播放（格式不受支持或服务器不支持分段读取）'; render(); };
+      if (m) m.onerror = () => { pv.error = '无法播放（格式不受支持或连接不支持分段读取）'; render(); };
     }
   }
 
@@ -893,7 +908,7 @@
       s = LOCAL;
     } else {
       s = state.servers.find(x => x.id === serverId);
-      if (!s) { toast('服务器已不存在，请重新添加', 'error'); return; }
+      if (!s) { toast('连接已不存在，请重新添加', 'error'); return; }
     }
     state.sheet = null; state.dialog = null;
     if (folder) { connectServer(s, path); return; }
@@ -1003,6 +1018,7 @@
       baseUrl: document.getElementById('f-url').value.trim(),
       username: document.getElementById('f-user').value.trim(),
       label: document.getElementById('f-label').value.trim(),
+      type: ed.type || 'webdav',
     };
     if (ed.id) params.id = ed.id;
     if (!ed.id || passwordEl.value !== '') params.password = passwordEl.value;
@@ -1036,24 +1052,24 @@
   }
   function connectionError(msg) {
     if (/证书/.test(msg)) return '证书无效';
-    if (/账号|密码|401/.test(msg)) return '认证失败';
-    if (/无法连接|超时|网络|timed out|Connection/i.test(msg)) return '无法连接';
+    if (/账号|密码|401|登录失败|凭据/.test(msg)) return '认证失败';
+    if (/无法连接|超时|网络|timed out|Connection|拒绝连接/i.test(msg)) return '无法连接';
     return '连接失败';
   }
   function showConnectionError(err) {
     const msg = (err && err.message) || '连接失败';
     feedback('error', connectionError(msg), msg);
-    if (/账号|密码|401/.test(msg)) { const pw = document.getElementById('f-pass'); if (pw) pw.focus(); }
+    if (/账号|密码|401|登录失败|凭据/.test(msg)) { const pw = document.getElementById('f-pass'); if (pw) pw.focus(); }
   }
   async function testServer() {
     const ed = state.editor;
     if (!ed || ed.busy) return;
     const params = editorParams();
-    if (!params.baseUrl) { feedback('error', '请填写服务器地址', ''); return; }
+    if (!params.baseUrl) { feedback('error', params.type === 'smb' ? '请填写共享地址' : '请填写服务器地址', ''); return; }
     ed.busy = 'test'; setFormBusy(true); setTestBtn(true); feedback('busy', '正在测试…', '');
     try {
       await api.call('serverTest', params);
-      ed.busy = null; setFormBusy(false); setTestBtn(false); feedback('ok', '连接成功', '服务器可以访问');
+      ed.busy = null; setFormBusy(false); setTestBtn(false); feedback('ok', '连接成功', '可以正常访问');
     } catch (err) {
       ed.busy = null; setFormBusy(false); setTestBtn(false);
       showConnectionError(err);
@@ -1063,7 +1079,7 @@
     const ed = state.editor;
     if (!ed || ed.busy) return;
     const params = editorParams();
-    if (!params.baseUrl) { feedback('error', '请填写服务器地址', ''); return; }
+    if (!params.baseUrl) { feedback('error', params.type === 'smb' ? '请填写共享地址' : '请填写服务器地址', ''); return; }
     ed.busy = 'save'; setFormBusy(true); setSaveBtn(true); feedback('busy', ed.id ? '正在保存…' : '正在连接…', '');
     try {
       await api.call('serverTest', params);
@@ -1160,7 +1176,7 @@
         state.dialog = null;
         if (d.fromEditor) { state.view = 'home'; state.editor = null; state.server = null; state.entries = []; }
         render();
-        toast('已删除服务器');
+        toast('已删除连接');
       } catch (e) {
         state.dialog = null; render(); toast(e.message || '删除失败', 'error');
       }
@@ -1276,6 +1292,15 @@
         break;
       }
       case 'test-server': testServer(); break;
+      case 'set-conn-type': {
+        const ed = state.editor; if (!ed || ed.busy || ed.type === el.dataset.type) break;
+        const val = id => { const f = document.getElementById(id); return f ? f.value : ''; };
+        ed.baseUrl = val('f-url').trim(); ed.username = val('f-user').trim(); ed.label = val('f-label').trim();
+        ed.passDraft = val('f-pass');
+        ed.type = el.dataset.type;
+        render();
+        break;
+      }
       case 'nav-back': goBack(); break;
       case 'crumb': enterDir(el.dataset.path); break;
       case 'refresh': if (!state.loadingList) loadList(); break;
@@ -1331,8 +1356,8 @@
 
   function openEditor(server, fromFiles) {
     state.editor = server
-      ? { id: server.id, label: server.label, baseUrl: server.baseUrl, username: server.username, hasPassword: server.hasPassword, fromFiles: !!fromFiles }
-      : { id: '', label: '', baseUrl: '', username: '', hasPassword: false, fromFiles: false };
+      ? { id: server.id, label: server.label, baseUrl: server.baseUrl, username: server.username, type: server.type || 'webdav', hasPassword: server.hasPassword, passDraft: '', fromFiles: !!fromFiles }
+      : { id: '', label: '', baseUrl: '', username: '', type: 'webdav', hasPassword: false, passDraft: '', fromFiles: false };
     state.view = 'editor'; state.sheet = null; state.dialog = null; state.scrollTop = 0;
     render();
   }
@@ -1413,7 +1438,7 @@
 
   async function init() {
     try { state.servers = await api.call('serversList'); }
-    catch (e) { toast(e.message || '无法读取服务器列表', 'error'); }
+    catch (e) { toast(e.message || '无法读取连接列表', 'error'); }
     await refreshLocalInfo();
     state.view = 'home';
     render();

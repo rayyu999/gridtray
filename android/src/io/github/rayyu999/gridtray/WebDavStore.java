@@ -135,9 +135,13 @@ final class WebDavStore {
         final InputStream body;
 
         Stream(Response r) {
-            this.status = r.status;
-            this.headers = r.headers;
-            this.body = r.body;
+            this(r.status, r.headers, r.body);
+        }
+
+        Stream(int status, Map<String, String> headers, InputStream body) {
+            this.status = status;
+            this.headers = headers;
+            this.body = body;
         }
 
         @Override public void close() {
