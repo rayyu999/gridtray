@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.util.Xml;
 import android.view.View;
 import android.view.WindowInsets;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity {
     private final Object tiffLock = new Object();
     // Atom feed avoids the 60/hour unauthenticated GitHub API rate limit; prereleases are recognized by their semver tag suffix.
     private static final String RELEASES_URL = "https://github.com/rayyu999/gridtray/releases.atom";
+    private static final String UPDATE_APK = "GridTray-Android.apk";
     private static final int REQ_UPLOAD = 1, REQ_DOWNLOAD_DIR = 2;
 
     private final ExecutorService net = Executors.newFixedThreadPool(4);
@@ -519,6 +521,9 @@ public final class MainActivity extends Activity {
                 case "checkUpdate":
                     reply(rid, checkUpdate(msg.optBoolean("includePrerelease", false)));
                     break;
+                case "downloadUpdate":
+                    reply(rid, downloadUpdate(msg.optString("version")));
+                    break;
                 default:
                     fail(rid, "未知操作：" + action);
             }
@@ -537,6 +542,69 @@ public final class MainActivity extends Activity {
         } catch (Exception e) {
             fail(rid, "无法打开浏览器");
         }
+    }
+
+    // Downloads the release APK into private storage, then hands it to the system installer via UpdateProvider.
+    private JSONObject downloadUpdate(String version) throws IOException {
+        if (version == null || !version.matches("[0-9A-Za-z._+-]+")) throw new IOException("版本号无效");
+        String url = "https://github.com/rayyu999/gridtray/releases/download/" + version + "/" + UPDATE_APK;
+        File dir = new File(getFilesDir(), "update");
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
+        File tmp = new File(dir, UPDATE_APK + ".tmp");
+        File apk = new File(dir, UPDATE_APK);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "GridTray-Android");
+            int code = c.getResponseCode();
+            if (code != 200) {
+                if (code == 404) throw new IOException("该版本未提供安装包（HTTP 404）");
+                throw new IOException("下载失败（HTTP " + code + "）");
+            }
+            long total = parseLong(c.getHeaderField("Content-Length"), -1);
+            long done = 0, last = 0;
+            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                event("updateProgress", CredentialStore.json("done", 0L, "total", total > 0 ? total : 0L));
+                for (int n; (n = in.read(buf)) != -1; ) {
+                    out.write(buf, 0, n);
+                    done += n;
+                    if (done > 50L * 1024 * 1024) throw new IOException("更新安装包过大");
+                    long now = System.currentTimeMillis();
+                    if (now - last >= 150 || (total > 0 && done == total)) {
+                        last = now;
+                        event("updateProgress", CredentialStore.json("done", done, "total", total > 0 ? total : done));
+                    }
+                }
+            }
+            if (total > 0 && done != total) throw new IOException("下载不完整，请重试");
+            if (!tmp.renameTo(apk)) throw new IOException("无法保存安装包");
+            event("updateProgress", CredentialStore.json("done", done, "total", done));
+        } catch (IOException e) {
+            tmp.delete();
+            String m = e.getMessage();
+            if (m != null && (m.contains("下载") || m.contains("安装包") || m.contains("版本"))) throw e;
+            throw new IOException("无法连接更新服务器，请检查网络");
+        } finally {
+            c.disconnect();
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception ignored) { }
+            throw new IOException("请在系统设置中允许 GridTray 安装应用，返回后重试");
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(Uri.parse("content://" + UpdateProvider.AUTHORITY + "/" + UPDATE_APK), "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            throw new IOException("无法打开系统安装界面");
+        }
+        return CredentialStore.json("version", version);
     }
 
     private String appVersion() {

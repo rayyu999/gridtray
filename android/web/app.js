@@ -302,8 +302,18 @@
       let nm = l.name || '';
       if (nm.indexOf(l.version) === 0) nm = nm.slice(l.version.length).trim();
       const tag = l.prerelease ? (nm ? ' · 预发布版' : '预发布版') : '';
-      return `<div class="result busy update-res" role="status">${ICON.check}<div><b>发现新版本 ${esc(l.version)}</b>${nm || tag ? `<span>${esc(nm)}${tag}</span>` : ''}</div></div>
-        <button class="btn primary update-btn" data-action="open-update">${ICON.download}<span>前往下载</span></button>`;
+      const dl = u.dl;
+      let status = '', kind = 'busy';
+      if (dl && dl.busy) {
+        status = dl.total > 0 ? `正在下载 ${Math.min(99, Math.floor(dl.done * 100 / dl.total))}%（${fmtSize(dl.done)} / ${fmtSize(dl.total)}）` : `正在下载 ${fmtSize(dl.done)}`;
+      } else if (u.dlError) { status = u.dlError; kind = 'bad'; }
+      else if (u.done) { status = '已下载，请在系统安装界面确认安装'; kind = 'ok'; }
+      const sub = [nm + tag, status].filter(Boolean).join(' · ');
+      const btn = dl && dl.busy
+        ? `<button class="btn primary update-btn" disabled><span class="spin">${ICON.spinner}</span><span>正在下载…</span></button>`
+        : `<button class="btn primary update-btn" data-action="open-update">${ICON.download}<span>${u.done ? '重新下载安装' : '下载并安装'}</span></button>`;
+      return `<div class="result ${kind} update-res" role="status">${kind === 'bad' ? ICON.warn : ICON.check}<div><b>发现新版本 ${esc(l.version)}</b>${sub ? `<span>${esc(sub)}</span>` : ''}</div></div>
+        ${btn}${u.dlError ? `<button class="text-btn update-alt" data-action="open-update-page">用浏览器打开</button>` : ''}`;
     }
     if (!l) {
       return `<div class="result update-res" role="status">${ICON.check}<div><b>${state.prerelease ? '暂无发布版本' : '暂无正式版发布'}</b><span>当前版本 ${esc(cur)}${state.prerelease ? '' : '，可切换到「含预发布」检查预发布版本'}</span></div></div>`;
@@ -325,6 +335,23 @@
       state.update = { error: e.message || '检查更新失败' };
     }
     if (state.view === 'settings') render();
+  }
+
+  async function startUpdate() {
+    const u = state.update, l = u && u.res && u.res.latest;
+    if (!l || (u.dl && u.dl.busy)) return;
+    u.done = false; u.dlError = '';
+    u.dl = { busy: true, done: 0, total: 0 };
+    render();
+    try {
+      await api.call('downloadUpdate', { version: l.version });
+      if (state.update !== u) return;
+      u.dl = null; u.done = true; render();
+      toast('已下载，请在系统安装界面确认安装');
+    } catch (e) {
+      if (state.update !== u) return;
+      u.dl = null; u.dlError = e.message || '下载失败'; render();
+    }
   }
 
   function refRowHtml(r, trailing) {
@@ -1222,7 +1249,8 @@
         savePrefs(); render();
         break;
       case 'check-update': checkUpdate(); break;
-      case 'open-update': {
+      case 'open-update': startUpdate(); break;
+      case 'open-update-page': {
         const l = state.update && state.update.res && state.update.res.latest;
         if (l && l.url) api.call('openUrl', { url: l.url }).catch(err => toast(err.message || '无法打开浏览器', 'error'));
         break;
@@ -1412,6 +1440,12 @@
     if (t && t.tagName === 'IMG' && t.dataset.thumb) t.style.display = 'none';
   }, true);
 
+  api.on('updateProgress', p => {
+    const u = state.update;
+    if (!u || !u.dl) return;
+    u.dl.done = p.done || 0; u.dl.total = p.total || 0;
+    if (state.view === 'settings') render();
+  });
   api.on('uploadProgress', p => { transfer = { kind: 'upload', name: p.name, done: p.sent, total: p.total }; renderTransfer(); });
   api.on('uploadDone', p => {
     transfer = null; renderTransfer();

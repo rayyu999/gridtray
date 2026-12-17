@@ -91,6 +91,14 @@
             : { version: 'v0.1.0', name: '正式版示例', url: 'https://github.com/rayyu999/gridtray/releases', prerelease: false, publishedAt: '' };
           return { current: '0.1.0-alpha.8', updateAvailable: true, latest };
         }
+        case 'downloadUpdate': {
+          const total = 2350000;
+          for (let done = 0; done <= total; done += Math.round(total / 8)) {
+            emit('updateProgress', { done: Math.min(done, total), total });
+            await wait(140);
+          }
+          return { version: params.version };
+        }
         case 'openUrl': return {};
         case 'list': return entriesAt(params.path);
         case 'mkdir': {

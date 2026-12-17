@@ -248,6 +248,7 @@ button.set-row:active { background: var(--surface-2); }
 .about small { display: block; margin-top: 2px; font-size: 12px; color: var(--text-2); }
 .update-res { margin-top: 12px; }
 .update-btn { margin-top: 10px; width: 100%; }
+.update-alt { margin-top: 6px; }
 
 /* ---- Server form ---- */
 .form { display: flex; flex-direction: column; gap: 16px; padding: 16px 0 24px; }
