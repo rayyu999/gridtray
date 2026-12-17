@@ -42,6 +42,9 @@
     eye: svg('<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>'),
     eyeOff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A9.8 9.8 0 0 1 12 6c6 0 10 6 10 6a16 16 0 0 1-3.3 3.9"/><path d="M6.5 8.5A16 16 0 0 0 2 12s4 6 10 6a9.7 9.7 0 0 0 4.2-.9"/>'),
     spinner: svg('<path d="M12 3a9 9 0 1 0 9 9" stroke-width="2.2"/>'),
+    star: svg('<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9 6.8 19.6l1-5.8L3.5 9.7l5.9-.9z"/>'),
+    starFill: svg('<path fill="currentColor" stroke="none" d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9 6.8 19.6l1-5.8L3.5 9.7l5.9-.9z"/>'),
+    tag: svg('<path d="M3.5 12.2V4.5a1 1 0 0 1 1-1h7.7l8.3 8.3a1.4 1.4 0 0 1 0 2l-6.7 6.7a1.4 1.4 0 0 1-2 0z"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>'),
   };
   ICON.kind = { folder: ICON.folder, image: ICON.image, video: ICON.video, audio: ICON.audio, text: ICON.text, archive: ICON.archive, doc: ICON.doc, other: ICON.file };
   const KIND_LABEL = { folder: '文件夹', image: '图片', video: '视频', audio: '音频', text: '文本', archive: '压缩包', doc: '文档', other: '文件' };
@@ -104,6 +107,7 @@
     layout: prefs.layout === 'grid' ? 'grid' : 'list',
     prerelease: !!prefs.prerelease,
     update: null,
+    tagFilter: null,
     selected: new Set(),
     selecting: false,
     preview: null,
@@ -115,6 +119,37 @@
   function savePrefs() {
     try { localStorage.setItem('gridtray.prefs', JSON.stringify({ sortKey: state.sortKey, sortDir: state.sortDir, layout: state.layout, prerelease: state.prerelease })); } catch (e) { }
   }
+
+  // shortcut: favorites/tags live in WebView localStorage keyed by serverId|path; renames/moves go stale and clearing app data loses them — move to native storage if that matters.
+  const lib = (() => {
+    try {
+      const o = JSON.parse(localStorage.getItem('gridtray.library') || '{}');
+      return { favs: o.favs && typeof o.favs === 'object' ? o.favs : {}, tags: o.tags && typeof o.tags === 'object' ? o.tags : {} };
+    } catch (e) { return { favs: {}, tags: {} }; }
+  })();
+  function saveLib() {
+    try { localStorage.setItem('gridtray.library', JSON.stringify(lib)); }
+    catch (e) { toast('无法保存收藏和标签', 'error'); }
+  }
+  const refKey = (serverId, path) => serverId + '|' + path;
+  const favOf = (serverId, path) => lib.favs[refKey(serverId, path)];
+  const tagsOf = (serverId, path) => (lib.tags[refKey(serverId, path)] || {}).tags || [];
+  function setFav(serverId, entry, on) {
+    const k = refKey(serverId, entry.path);
+    if (on) lib.favs[k] = { serverId, path: entry.path, name: entry.name, folder: !!entry.folder };
+    else delete lib.favs[k];
+  }
+  function setTags(serverId, entry, tags) {
+    const k = refKey(serverId, entry.path);
+    if (tags.length) lib.tags[k] = { serverId, path: entry.path, name: entry.name, folder: !!entry.folder, tags };
+    else delete lib.tags[k];
+  }
+  function allTagNames() {
+    const set = new Set();
+    Object.values(lib.tags).forEach(it => (it.tags || []).forEach(t => set.add(t)));
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }
+  const serverLabel = id => id === 'local' ? '本机存储' : ((state.servers.find(s => s.id === id) || {}).label || '服务器已删除');
   let previewToken = 0;
 
   // ---- toast & transfer strip ----
@@ -188,6 +223,7 @@
         <span class="server-main"><div class="server-name">${esc(s.label)}</div><div class="server-url">${esc(hostOf(s.baseUrl))}${s.username ? ' · ' + esc(s.username) : ''}</div></span>
         <button class="icon-btn" data-action="server-menu" data-id="${esc(s.id)}" aria-label="服务器操作">${ICON.more}</button>
       </div>`).join('');
+    const favCount = Object.keys(lib.favs).length, tagCount = allTagNames().length;
     return `<div class="view tabbed">
       <header class="topbar">
         <div class="app-brand"><span class="brand-mark">${ICON.logo}</span><div><h1>GridTray</h1><p>格屉 · 文件管理</p></div></div>
@@ -195,6 +231,10 @@
       </header>
       <main class="scroller home">
         ${storageCard}
+        <div class="home-quick">
+          <button class="quick-card" data-action="open-favs"><span class="quick-ic">${ICON.starFill}</span><span><b>收藏</b><small>${favCount ? favCount + ' 项' : '还没有收藏'}</small></span></button>
+          <button class="quick-card" data-action="open-tags"><span class="quick-ic">${ICON.tag}</span><span><b>标签</b><small>${tagCount ? tagCount + ' 个标签' : '还没有标签'}</small></span></button>
+        </div>
         <div class="home-h">WebDAV 服务器</div>
         ${serverCards || '<p class="home-empty">还没有添加 WebDAV 服务器</p>'}
         <button class="big-add" data-action="add-server">${ICON.plus}<span>添加 WebDAV 服务器</span></button>
@@ -271,6 +311,60 @@
       state.update = { error: e.message || '检查更新失败' };
     }
     if (state.view === 'settings') render();
+  }
+
+  function refRowHtml(r, trailing) {
+    const kind = r.folder ? 'folder' : kindOf(r.name);
+    const meta = serverLabel(r.serverId) + ' · ' + (r.path || '/');
+    return `<div class="row" data-action="open-ref" data-server="${esc(r.serverId)}" data-path="${esc(r.path)}" data-folder="${r.folder ? 1 : 0}">
+      <span class="row-icon t-${kind}">${ICON.kind[kind]}</span>
+      <span class="row-main"><span class="row-name">${esc(r.name)}</span><span class="row-meta">${esc(meta)}</span></span>
+      ${trailing || ''}
+    </div>`;
+  }
+
+  function renderFavs() {
+    const list = Object.values(lib.favs);
+    const body = list.length
+      ? '<div class="rows">' + list.map(f => refRowHtml(f, `<button class="icon-btn fav-on" data-action="fav-remove" data-key="${esc(refKey(f.serverId, f.path))}" aria-label="取消收藏">${ICON.starFill}</button>`)).join('') + '</div>'
+      : `<div class="state"><div class="ill">${ICON.star}</div><h3>还没有收藏</h3><p>在预览页点星标，或长按多选文件后点「收藏」。</p></div>`;
+    return `<div class="view">
+      <header class="topbar">
+        <button class="icon-btn" data-action="nav-back" aria-label="返回">${ICON.back}</button>
+        <div class="title"><div class="t1">收藏</div><div class="t2">${list.length ? list.length + ' 项' : ''}</div></div>
+        <span style="width:44px"></span>
+      </header>
+      <main class="scroller" id="scroller">${body}</main>
+    </div>`;
+  }
+
+  function renderTags() {
+    const filter = state.tagFilter;
+    let title = '标签', sub = '', body;
+    if (filter) {
+      const items = Object.entries(lib.tags).filter(([, it]) => (it.tags || []).includes(filter)).map(([key, it]) => Object.assign({ key }, it));
+      title = '#' + filter; sub = items.length + ' 项';
+      body = items.length
+        ? '<div class="rows">' + items.map(it => refRowHtml(it, `<button class="icon-btn" data-action="untag-item" data-key="${esc(it.key)}" data-tag="${esc(filter)}" aria-label="移除此标签">${ICON.close}</button>`)).join('') + '</div>'
+        : `<div class="state"><div class="ill">${ICON.tag}</div><h3>没有带此标签的项目</h3></div>`;
+    } else {
+      const names = allTagNames();
+      sub = names.length ? names.length + ' 个标签' : '';
+      body = names.length
+        ? '<div class="rows">' + names.map(t => {
+            const n = Object.values(lib.tags).filter(it => (it.tags || []).includes(t)).length;
+            return `<button class="row" data-action="open-tag" data-tag="${esc(t)}"><span class="row-icon t-folder">${ICON.tag}</span><span class="row-main"><span class="row-name">${esc(t)}</span><span class="row-meta">${n} 个项目</span></span><span class="row-chev">${ICON.chevronRight}</span></button>`;
+          }).join('') + '</div>'
+        : `<div class="state"><div class="ill">${ICON.tag}</div><h3>还没有标签</h3><p>在预览页点标签，或长按单选一个项目后点「标签」。</p></div>`;
+    }
+    return `<div class="view">
+      <header class="topbar">
+        <button class="icon-btn" data-action="nav-back" aria-label="返回">${ICON.back}</button>
+        <div class="title"><div class="t1">${esc(title)}</div><div class="t2">${esc(sub)}</div></div>
+        <span style="width:44px"></span>
+      </header>
+      <main class="scroller" id="scroller">${body}</main>
+    </div>`;
   }
 
   function renderEditor() {
@@ -378,9 +472,12 @@
     else if (state.listError) body = `<div class="state"><div class="ill">${ICON.cloudOff}</div><h3>无法打开文件夹</h3><p>${esc(state.listError)}</p><button class="btn primary" data-action="refresh">${ICON.refresh}<span>重试</span></button></div>`;
     else if (!state.entries.length) body = `<div class="state"><div class="ill">${ICON.inbox}</div><h3>这里什么都没有</h3><p>${local ? '点击右下角的 + 新建一个文件夹。' : '点击右下角的 + 上传文件，或新建一个文件夹。'}</p><button class="btn ghost" data-action="new-folder">新建文件夹</button></div>`;
     else body = state.layout === 'grid' ? gridHtml(sortedEntries()) : rowsHtml(sortedEntries());
+    const allFav = state.selecting && state.selected.size > 0 && selectedEntries().every(e => favOf(state.server.id, e.path));
     const bottom = selecting
       ? `<footer class="actionbar">
           ${local ? '' : `<button class="act" data-action="batch-download">${ICON.download}<span>下载</span></button>`}
+          <button class="act" data-action="batch-fav" aria-pressed="${allFav}" aria-label="${allFav ? '取消收藏' : '收藏'}">${allFav ? ICON.starFill : ICON.star}<span>${allFav ? '已收藏' : '收藏'}</span></button>
+          <button class="act" data-action="batch-tag"${state.selected.size === 1 ? '' : ' disabled'}>${ICON.tag}<span>标签</span></button>
           <button class="act" data-action="batch-move">${ICON.move}<span>移动</span></button>
           <button class="act" data-action="batch-copy">${ICON.copy}<span>复制</span></button>
           <button class="act" data-action="batch-rename"${state.selected.size === 1 ? '' : ' disabled'}>${ICON.edit}<span>重命名</span></button>
@@ -404,7 +501,9 @@
     const local = isLocal();
     const dl = local ? '' : `<button class="btn primary" data-action="preview-download">${ICON.download}<span>下载到本机</span></button>`;
     const k = kindOf(e.name);
-    const sub = KIND_LABEL[k] + (e.size ? ' · ' + fmtSize(e.size) : '');
+    const fav = !!favOf(state.server.id, e.path);
+    const tags = tagsOf(state.server.id, e.path);
+    const sub = [KIND_LABEL[k] + (e.size ? ' · ' + fmtSize(e.size) : ''), tags.length ? tags.map(t => '#' + t).join(' ') : ''].filter(Boolean).join(' · ');
     let body;
     if (pv.error) {
       body = `<div class="pv-fallback">${ICON.kind[k]}<p>${esc(pv.error)}</p>${dl}</div>`;
@@ -423,7 +522,9 @@
       <header class="topbar">
         <button class="icon-btn" data-action="preview-close" aria-label="返回">${ICON.back}</button>
         <div class="title"><div class="t1">${esc(e.name)}</div><div class="t2">${esc(sub)}</div></div>
-        ${local ? '<span style="width:44px"></span>' : `<button class="icon-btn" data-action="preview-download" aria-label="下载">${ICON.download}</button>`}
+        <button class="icon-btn${fav ? ' on' : ''}" data-action="preview-fav" aria-label="${fav ? '取消收藏' : '收藏'}" aria-pressed="${fav}">${fav ? ICON.starFill : ICON.star}</button>
+        <button class="icon-btn" data-action="preview-tag" aria-label="标签">${ICON.tag}</button>
+        ${local ? '' : `<button class="icon-btn" data-action="preview-download" aria-label="下载">${ICON.download}</button>`}
       </header>
       <div id="transfer-root">${transferHtml()}</div>
       <div class="pv-body">${body}</div>
@@ -526,6 +627,17 @@
           <button class="btn ghost" data-action="dialog-cancel"${busy}>取消</button>
           <button class="btn danger" data-action="dialog-confirm"${busy}>删除</button>
         </div>`;
+    } else if (d.type === 'tags') {
+      const names = allTagNames();
+      inner = `<div class="sheet-handle"></div>
+        <div class="sheet-h">标签<span class="sheet-sub">${esc(d.entry.name)}</span></div>
+        ${names.length ? `<div class="tag-pick">${names.map(t => `<button class="tag-chip${d.tags.has(t) ? ' sel' : ''}" data-action="tag-toggle" data-tag="${esc(t)}" aria-pressed="${d.tags.has(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
+        <input class="input" id="dlg-tag" type="text" autocomplete="off" spellcheck="false" maxlength="100" placeholder="输入新标签，多个用逗号或空格分隔" value="${esc(d.typed || '')}">
+        <p class="hint" id="dlg-hint"></p>
+        <div class="row2">
+          <button class="btn ghost" data-action="dialog-cancel"${busy}>取消</button>
+          <button class="btn primary" data-action="dialog-confirm"${busy}>保存</button>
+        </div>`;
     }
     return `<div class="overlay" data-action="overlay-close"><div class="sheet">${inner}</div></div>`;
   }
@@ -536,6 +648,8 @@
     else if (state.picker) html = renderPicker();
     else if (state.view === 'home') html = renderHome();
     else if (state.view === 'settings') html = renderSettings();
+    else if (state.view === 'favs') html = renderFavs();
+    else if (state.view === 'tags') html = renderTags();
     else if (state.view === 'editor') html = renderEditor();
     else if (state.view === 'files') html = renderFiles();
     if (state.sheet) html += renderSheet();
@@ -724,8 +838,8 @@
     connectServer(LOCAL);
   }
 
-  function connectServer(s) {
-    state.server = s; state.path = ''; state.entries = []; state.scrollTop = 0;
+  function connectServer(s, path) {
+    state.server = s; state.path = path || ''; state.entries = []; state.scrollTop = 0;
     state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null;
     state.view = 'files';
     loadList();
@@ -771,8 +885,29 @@
     render();
   }
 
+  async function openRef(serverId, path, folder) {
+    let s;
+    if (serverId === 'local') {
+      await refreshLocalInfo();
+      if (!state.localInfo.granted) { state.view = 'home'; render(); await openLocal(); return; }
+      s = LOCAL;
+    } else {
+      s = state.servers.find(x => x.id === serverId);
+      if (!s) { toast('服务器已不存在，请重新添加', 'error'); return; }
+    }
+    state.sheet = null; state.dialog = null;
+    if (folder) { connectServer(s, path); return; }
+    state.view = 'files'; state.server = s; state.path = parentPath(path); state.entries = []; state.scrollTop = 0;
+    state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null;
+    await loadList();
+    if (state.server !== s || state.path !== parentPath(path)) return;
+    const entry = state.entries.find(e => e.path === path);
+    if (entry) openPreview(entry);
+    else if (!state.listError) toast('文件已不存在或已移动', 'error');
+  }
+
   function goHome() {
-    state.view = 'home'; state.server = null; state.entries = []; state.scrollTop = 0;
+    state.view = 'home'; state.server = null; state.entries = []; state.scrollTop = 0; state.tagFilter = null;
     state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null;
     render();
     refreshLocalInfo().then(() => { if (state.view === 'home') render(); });
@@ -785,6 +920,11 @@
     if (state.sheet) { state.sheet = null; render(); return true; }
     if (state.view === 'editor') { leaveEditor(); return true; }
     if (state.view === 'settings') { state.view = 'home'; state.scrollTop = 0; render(); return true; }
+    if (state.view === 'favs') { state.view = 'home'; state.scrollTop = 0; render(); return true; }
+    if (state.view === 'tags') {
+      if (state.tagFilter) state.tagFilter = null; else state.view = 'home';
+      state.scrollTop = 0; render(); return true;
+    }
     if (state.view === 'files') {
       if (state.selecting) { exitSelect(); return true; }
       if (state.path) { enterDir(parentPath(state.path)); return true; }
@@ -982,6 +1122,21 @@
         document.querySelectorAll('.overlay .btn').forEach(b => { b.disabled = false; });
         if (hint) hint.textContent = e.message || '操作失败';
       }
+    } else if (d.type === 'tags') {
+      const input = document.getElementById('dlg-tag');
+      const hint = document.getElementById('dlg-hint');
+      const tags = new Set(d.tags);
+      const extra = (input ? input.value : '').split(/[,，、;；\s]+/).map(t => t.trim().replace(/^#+/, '')).filter(Boolean);
+      for (const t of extra) {
+        if (t.length > 20) { if (hint) hint.textContent = '单个标签最多 20 个字'; return; }
+        tags.add(t);
+      }
+      if (tags.size > 20) { if (hint) hint.textContent = '最多 20 个标签'; return; }
+      setTags(d.serverId, d.entry, Array.from(tags).sort((a, b) => a.localeCompare(b, 'zh-CN')));
+      saveLib();
+      state.dialog = null;
+      render();
+      toast(tags.size ? '已保存标签' : '已清除标签');
     } else if (d.type === 'delete') {
       const count = d.entries.length;
       d.busy = true;
@@ -1048,6 +1203,60 @@
         break;
       }
       case 'set-layout': state.layout = el.dataset.layout === 'grid' ? 'grid' : 'list'; savePrefs(); render(); break;
+      case 'open-favs': state.view = 'favs'; state.scrollTop = 0; state.sheet = null; state.dialog = null; render(); break;
+      case 'open-tags': state.view = 'tags'; state.tagFilter = null; state.scrollTop = 0; state.sheet = null; state.dialog = null; render(); break;
+      case 'open-tag': state.tagFilter = el.dataset.tag || null; state.scrollTop = 0; render(); break;
+      case 'open-ref': openRef(el.dataset.server, el.dataset.path, el.dataset.folder === '1'); break;
+      case 'fav-remove': delete lib.favs[el.dataset.key]; saveLib(); render(); toast('已取消收藏'); break;
+      case 'untag-item': {
+        const it = lib.tags[el.dataset.key];
+        if (!it) break;
+        const next = (it.tags || []).filter(t => t !== el.dataset.tag);
+        if (next.length) it.tags = next; else delete lib.tags[el.dataset.key];
+        saveLib(); render(); toast('已移除标签');
+        break;
+      }
+      case 'preview-fav': {
+        const pv = state.preview;
+        if (!pv || !state.server) break;
+        const on = !favOf(state.server.id, pv.entry.path);
+        setFav(state.server.id, pv.entry, on);
+        saveLib(); render(); toast(on ? '已收藏' : '已取消收藏');
+        break;
+      }
+      case 'preview-tag': {
+        const pv = state.preview;
+        if (!pv || !state.server) break;
+        state.dialog = { type: 'tags', serverId: state.server.id, entry: pv.entry, tags: new Set(tagsOf(state.server.id, pv.entry.path)) };
+        render();
+        break;
+      }
+      case 'batch-fav': {
+        const list = selectedEntries();
+        if (!list.length || !state.server) break;
+        const sid = state.server.id, on = !list.every(e => favOf(sid, e.path));
+        list.forEach(e => setFav(sid, e, on));
+        saveLib(); render();
+        toast(on ? '已收藏 ' + list.length + ' 项' : '已取消收藏');
+        break;
+      }
+      case 'batch-tag': {
+        const list = selectedEntries();
+        if (list.length !== 1 || !state.server) break;
+        const e = list[0];
+        state.dialog = { type: 'tags', serverId: state.server.id, entry: e, tags: new Set(tagsOf(state.server.id, e.path)) };
+        render();
+        break;
+      }
+      case 'tag-toggle': {
+        const d = state.dialog;
+        if (!d || d.type !== 'tags') break;
+        const t = el.dataset.tag;
+        if (d.tags.has(t)) d.tags.delete(t); else d.tags.add(t);
+        el.classList.toggle('sel', d.tags.has(t));
+        el.setAttribute('aria-pressed', d.tags.has(t));
+        break;
+      }
       case 'open-local': openLocal(); break;
       case 'open-server': { const s = state.servers.find(x => x.id === el.dataset.id); if (s) { state.sheet = null; state.dialog = null; connectServer(s); } break; }
       case 'server-menu': state.sheet = { type: 'server', id: el.dataset.id }; render(); break;
@@ -1160,7 +1369,7 @@
     if (e.target && e.target.id === 'server-form') { e.preventDefault(); saveServer(); }
   });
   app.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && e.target && e.target.id === 'dlg-input') { e.preventDefault(); confirmDialog(); }
+    if (e.key === 'Enter' && e.target && (e.target.id === 'dlg-input' || e.target.id === 'dlg-tag')) { e.preventDefault(); confirmDialog(); }
   });
   app.addEventListener('contextmenu', e => { if (e.target.closest('[data-item]')) e.preventDefault(); });
   app.addEventListener('error', e => {
