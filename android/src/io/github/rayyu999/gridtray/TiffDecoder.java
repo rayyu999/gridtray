@@ -7,9 +7,9 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
 /**
- * Minimal baseline TIFF decoder (strip-based, chunky).
+ * Minimal baseline TIFF decoder (strips or tiles, chunky).
  * Pure Java on purpose: Android has no TIFF decoder and this can be tested on a desktop JVM.
- * shortcut: no CCITT/JPEG compression, tiles, BigTIFF, planar, orientation tag or alpha; add when users report such files.
+ * shortcut: no JPEG compression, BigTIFF, planar, YCbCr, orientation tag or alpha; add when users report such files.
  */
 final class TiffDecoder {
     static final class Image {
@@ -19,9 +19,12 @@ final class TiffDecoder {
     }
 
     private static final int MAX_OUT_PIXELS = 4_000_000;
+    private static final int MAX_BLOCK_BYTES = 256 * 1024 * 1024;
     private static final int TAG_WIDTH = 256, TAG_HEIGHT = 257, TAG_BITS = 258, TAG_COMPRESSION = 259,
-        TAG_PHOTOMETRIC = 262, TAG_STRIP_OFFSETS = 273, TAG_SAMPLES = 277, TAG_ROWS_PER_STRIP = 278,
-        TAG_STRIP_COUNTS = 279, TAG_PLANAR = 284, TAG_PREDICTOR = 317, TAG_COLORMAP = 320, TAG_TILE_WIDTH = 322;
+        TAG_PHOTOMETRIC = 262, TAG_FILL_ORDER = 266, TAG_STRIP_OFFSETS = 273, TAG_SAMPLES = 277,
+        TAG_ROWS_PER_STRIP = 278, TAG_STRIP_COUNTS = 279, TAG_PLANAR = 284, TAG_T4_OPTIONS = 292,
+        TAG_PREDICTOR = 317, TAG_COLORMAP = 320, TAG_TILE_WIDTH = 322, TAG_TILE_LENGTH = 323,
+        TAG_TILE_OFFSETS = 324, TAG_TILE_COUNTS = 325;
 
     private TiffDecoder() { }
 
@@ -31,7 +34,9 @@ final class TiffDecoder {
         if (d[0] == 'I' && d[1] == 'I') le = true;
         else if (d[0] == 'M' && d[1] == 'M') le = false;
         else throw bad("不是有效的 TIFF 文件");
-        if (u16(d, 2, le) != 42) throw bad("不支持的 TIFF 版本");
+        int magic = u16(d, 2, le);
+        if (magic == 43) throw bad("暂不支持 BigTIFF 格式");
+        if (magic != 42) throw bad("不支持的 TIFF 版本");
         long ifd = u32(d, 4, le);
         if (ifd < 8 || ifd + 2 > d.length) throw bad("TIFF 文件已损坏");
         int n = u16(d, (int) ifd, le);
@@ -55,18 +60,18 @@ final class TiffDecoder {
             tags.put(tag, vals);
         }
 
-        if (tags.containsKey(TAG_TILE_WIDTH)) throw bad("暂不支持分块存储的 TIFF");
         long w0 = val(tags, TAG_WIDTH, 0), h0 = val(tags, TAG_HEIGHT, 0);
         if (w0 <= 0 || h0 <= 0 || w0 > 65535 || h0 > 65535) throw bad("TIFF 尺寸无效");
         int width = (int) w0, height = (int) h0;
         int compression = (int) val(tags, TAG_COMPRESSION, 1);
-        if (compression != 1 && compression != 5 && compression != 8 && compression != 32946 && compression != 32773) {
+        if (compression != 1 && compression != 2 && compression != 3 && compression != 4 && compression != 5
+            && compression != 8 && compression != 32946 && compression != 32773) {
             throw bad("不支持的 TIFF 压缩方式（" + compression + "）");
         }
         int photometric = (int) val(tags, TAG_PHOTOMETRIC, 1);
         int samples = (int) val(tags, TAG_SAMPLES, 1);
-        int rowsPerStrip = (int) Math.min(val(tags, TAG_ROWS_PER_STRIP, height), height);
-        if (rowsPerStrip <= 0) rowsPerStrip = height;
+        int fillOrder = (int) val(tags, TAG_FILL_ORDER, 1);
+        if (fillOrder != 1 && fillOrder != 2) throw bad("不支持的 TIFF 填充顺序");
         if (val(tags, TAG_PLANAR, 1) != 1) throw bad("暂不支持分离通道的 TIFF");
         int predictor = (int) val(tags, TAG_PREDICTOR, 1);
         if (predictor != 1 && predictor != 2) throw bad("不支持的 TIFF 预测器");
@@ -76,71 +81,150 @@ final class TiffDecoder {
         if (bps != null) for (int i = 0; i < Math.min(samples, bps.length); i++) if (bps[i] != bits) throw bad("暂不支持该 TIFF 图像类型");
         boolean gray = (photometric == 0 || photometric == 1) && samples == 1 && (bits == 1 || bits == 8 || bits == 16);
         boolean rgb = photometric == 2 && bits == 8 && (samples == 3 || samples == 4);
+        boolean cmyk = photometric == 5 && bits == 8 && samples == 4;
         boolean palette = photometric == 3 && bits == 8 && samples == 1;
-        if (!gray && !rgb && !palette) throw bad("暂不支持该 TIFF 图像类型");
+        if (!gray && !rgb && !cmyk && !palette) {
+            throw bad("暂不支持该 TIFF 图像类型（颜色模式 " + photometric + "，" + bits + " 位，" + samples + " 通道）");
+        }
+        boolean bilevel = gray && bits == 1;
+        boolean ccitt = compression == 2 || compression == 3 || compression == 4;
+        if (ccitt && !bilevel) throw bad("CCITT 传真压缩仅支持 1 位黑白图");
         if (predictor == 2 && bits == 1) throw bad("暂不支持该 TIFF 图像类型");
         long[] cmap = tags.get(TAG_COLORMAP);
         if (palette && (cmap == null || cmap.length < 768)) throw bad("TIFF 文件已损坏");
+        int t4Options = (int) val(tags, TAG_T4_OPTIONS, 0);
 
-        long rowBytesL = ((long) width * samples * bits + 7) / 8;
-        if (rowBytesL > 4_000_000) throw bad("TIFF 尺寸无效");
-        int rowBytes = (int) rowBytesL;
-        long[] offsets = tags.get(TAG_STRIP_OFFSETS);
-        if (offsets == null || offsets.length == 0) throw bad("TIFF 缺少图像数据");
-        int strips = (height + rowsPerStrip - 1) / rowsPerStrip;
-        if (offsets.length < strips) throw bad("TIFF 文件已损坏");
-        long[] counts = tags.get(TAG_STRIP_COUNTS);
+        boolean tiled = tags.containsKey(TAG_TILE_WIDTH) || tags.containsKey(TAG_TILE_OFFSETS);
+        int blockW, blockH, cols, blockRows;
+        long[] offsets, counts;
+        if (tiled) {
+            blockW = (int) val(tags, TAG_TILE_WIDTH, 0);
+            blockH = (int) val(tags, TAG_TILE_LENGTH, 0);
+            if (blockW <= 0 || blockH <= 0 || blockW > 65535 || blockH > 65535) throw bad("TIFF 尺寸无效");
+            cols = (width + blockW - 1) / blockW;
+            blockRows = (height + blockH - 1) / blockH;
+            offsets = tags.get(TAG_TILE_OFFSETS);
+            counts = tags.get(TAG_TILE_COUNTS);
+            if (offsets == null) throw bad("TIFF 缺少图像数据");
+        } else {
+            blockW = width;
+            blockH = (int) Math.min(val(tags, TAG_ROWS_PER_STRIP, height), height);
+            if (blockH <= 0) blockH = height;
+            cols = 1;
+            blockRows = (height + blockH - 1) / blockH;
+            offsets = tags.get(TAG_STRIP_OFFSETS);
+            counts = tags.get(TAG_STRIP_COUNTS);
+            if (offsets == null || offsets.length == 0) throw bad("TIFF 缺少图像数据");
+        }
+        int blocks = cols * blockRows;
+        if (offsets.length < blocks) throw bad("TIFF 文件已损坏");
+        long blockRowBytesL = ((long) blockW * samples * bits + 7) / 8;
+        if (blockRowBytesL > 4_000_000) throw bad("TIFF 尺寸无效");
+        int blockRowBytes = (int) blockRowBytesL;
         if (counts == null) {
             if (compression != 1) throw bad("TIFF 文件已损坏");
-            counts = new long[strips];
-            for (int s = 0; s < strips; s++) counts[s] = (long) Math.min(rowsPerStrip, height - s * rowsPerStrip) * rowBytes;
+            counts = new long[blocks];
+            for (int i = 0; i < blocks; i++) {
+                int bh = tiled ? blockH : Math.min(blockH, height - (i / cols) * blockH);
+                counts[i] = (long) bh * blockRowBytes;
+            }
         }
-        if (counts.length < strips) throw bad("TIFF 文件已损坏");
+        if (counts.length < blocks) throw bad("TIFF 文件已损坏");
 
         int step = 1;
         while ((long) ((width + step - 1) / step) * ((height + step - 1) / step) > MAX_OUT_PIXELS) step++;
         int outW = (width + step - 1) / step, outH = (height + step - 1) / step;
         int[] argb = new int[outW * outH];
 
-        for (int s = 0; s < strips; s++) {
-            int y0 = s * rowsPerStrip;
-            int rows = Math.min(rowsPerStrip, height - y0);
-            int need = rows * rowBytes;
-            if (need > 256 * 1024 * 1024) throw bad("TIFF 图像过大");
-            long off = offsets[s], cnt = counts[s];
-            if (off < 0 || cnt < 0 || off + cnt > d.length) throw bad("TIFF 文件已损坏");
-            byte[] row = decompress(d, (int) off, (int) cnt, compression, need);
-            if (predictor == 2) undoPredictor(row, rows, width, rowBytes, samples, bits, le);
-            for (int r = 0; r < rows; r++) {
-                int y = y0 + r;
-                if (y % step != 0) continue;
-                int base = (y / step) * outW, rp = r * rowBytes;
-                for (int ox = 0, sx = 0; ox < outW; ox++, sx += step) {
-                    int c;
-                    if (gray) {
-                        int v = bits == 1 ? (((row[rp + (sx >> 3)] >> (7 - (sx & 7))) & 1) * 255)
-                            : bits == 8 ? (row[rp + sx] & 0xFF) : (u16(row, rp + sx * 2, le) >>> 8);
-                        if (photometric == 0) v = 255 - v; // WhiteIsZero
-                        c = (v << 16) | (v << 8) | v;
-                    } else if (rgb) {
-                        int p = rp + sx * samples;
-                        c = ((row[p] & 0xFF) << 16) | ((row[p + 1] & 0xFF) << 8) | (row[p + 2] & 0xFF);
-                    } else {
-                        int idx = row[rp + sx] & 0xFF;
-                        c = ((int) (cmap[idx] >> 8) << 16) | ((int) (cmap[256 + idx] >> 8) << 8) | (int) (cmap[512 + idx] >> 8);
-                    }
-                    argb[base + ox] = 0xFF000000 | c;
+        Ctx ctx = new Ctx();
+        ctx.argb = argb; ctx.outW = outW; ctx.height = height; ctx.step = step; ctx.width = width;
+        ctx.bits = bits; ctx.samples = samples; ctx.photometric = photometric; ctx.le = le;
+        ctx.gray = gray; ctx.bilevel = bilevel; ctx.rgb = rgb; ctx.cmyk = cmyk; ctx.cmap = cmap;
+
+        for (int by = 0; by < blockRows; by++) {
+            int blockY = by * blockH;
+            int rows = tiled ? blockH : Math.min(blockH, height - blockY);
+            long needL = (long) rows * blockRowBytes;
+            if (needL > MAX_BLOCK_BYTES) throw bad("TIFF 图像过大");
+            int need = (int) needL;
+            for (int bx = 0; bx < cols; bx++) {
+                int bi = by * cols + bx;
+                long off = offsets[bi], cnt = counts[bi];
+                if (off < 0 || cnt < 0 || off + cnt > d.length) throw bad("TIFF 文件已损坏");
+                byte[] data;
+                int dataOff = 0;
+                if (ccitt) {
+                    data = decodeFax(d, (int) off, (int) cnt, blockW, rows, compression, t4Options, fillOrder);
+                } else if (compression == 1 && predictor != 2) {
+                    if (cnt < need) throw bad("TIFF 文件已损坏");
+                    data = d;
+                    dataOff = (int) off;
+                } else {
+                    data = decompress(d, (int) off, (int) cnt, compression, need);
+                    if (predictor == 2) undoPredictor(data, rows, blockW, blockRowBytes, samples, bits, le);
                 }
+                ctx.paint(bx * blockW, blockY, blockW, rows, data, dataOff, blockRowBytes);
             }
         }
         return new Image(outW, outH, argb);
     }
 
+    private static byte[] decodeFax(byte[] d, int off, int len, int width, int rows, int compression, int t4Options,
+                                    int fillOrder) throws IOException {
+        if (fillOrder == 2) {
+            byte[] rev = new byte[len];
+            for (int i = 0; i < len; i++) rev[i] = (byte) (Integer.reverse(d[off + i] & 0xFF) >>> 24);
+            return FaxDecoder.decode(rev, 0, len, width, rows, compression, t4Options);
+        }
+        return FaxDecoder.decode(d, off, len, width, rows, compression, t4Options);
+    }
+
+    private static final class Ctx {
+        int[] argb;
+        int outW, height, step, width, bits, samples, photometric;
+        boolean le, gray, bilevel, rgb, cmyk;
+        long[] cmap;
+
+        void paint(int blockX, int blockY, int blockW, int rows, byte[] data, int dataOff, int rowBytes) {
+            int sx0 = ((blockX + step - 1) / step) * step;
+            int blockEnd = Math.min(blockX + blockW, width);
+            for (int r = 0; r < rows; r++) {
+                int gy = blockY + r;
+                if (gy >= height) break;
+                if (gy % step != 0) continue;
+                int base = (gy / step) * outW, rp = dataOff + r * rowBytes;
+                for (int sx = sx0; sx < blockEnd; sx += step) {
+                    int lx = sx - blockX, c;
+                    if (gray) {
+                        int v = bilevel ? (((data[rp + (lx >> 3)] >> (7 - (lx & 7))) & 1) * 255)
+                            : bits == 8 ? (data[rp + lx] & 0xFF) : (u16(data, rp + lx * 2, le) >>> 8);
+                        if (photometric == 0) v = 255 - v; // WhiteIsZero
+                        c = (v << 16) | (v << 8) | v;
+                    } else if (rgb) {
+                        int p = rp + lx * samples;
+                        c = ((data[p] & 0xFF) << 16) | ((data[p + 1] & 0xFF) << 8) | (data[p + 2] & 0xFF);
+                    } else if (cmyk) {
+                        int p = rp + lx * 4;
+                        int k = 255 - (data[p + 3] & 0xFF);
+                        c = (((255 - (data[p] & 0xFF)) * k / 255) << 16)
+                            | (((255 - (data[p + 1] & 0xFF)) * k / 255) << 8)
+                            | ((255 - (data[p + 2] & 0xFF)) * k / 255);
+                    } else {
+                        int idx = data[rp + lx] & 0xFF;
+                        c = ((int) (cmap[idx] >> 8) << 16) | ((int) (cmap[256 + idx] >> 8) << 8) | (int) (cmap[512 + idx] >> 8);
+                    }
+                    argb[base + sx / step] = 0xFF000000 | c;
+                }
+            }
+        }
+    }
+
     private static boolean wanted(int tag) {
         return tag == TAG_WIDTH || tag == TAG_HEIGHT || tag == TAG_BITS || tag == TAG_COMPRESSION
-            || tag == TAG_PHOTOMETRIC || tag == TAG_STRIP_OFFSETS || tag == TAG_SAMPLES || tag == TAG_ROWS_PER_STRIP
-            || tag == TAG_STRIP_COUNTS || tag == TAG_PLANAR || tag == TAG_PREDICTOR || tag == TAG_COLORMAP
-            || tag == TAG_TILE_WIDTH;
+            || tag == TAG_PHOTOMETRIC || tag == TAG_FILL_ORDER || tag == TAG_STRIP_OFFSETS || tag == TAG_SAMPLES
+            || tag == TAG_ROWS_PER_STRIP || tag == TAG_STRIP_COUNTS || tag == TAG_PLANAR || tag == TAG_T4_OPTIONS
+            || tag == TAG_PREDICTOR || tag == TAG_COLORMAP || tag == TAG_TILE_WIDTH || tag == TAG_TILE_LENGTH
+            || tag == TAG_TILE_OFFSETS || tag == TAG_TILE_COUNTS;
     }
 
     private static byte[] decompress(byte[] src, int off, int len, int compression, int need) throws IOException {

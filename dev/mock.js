@@ -65,8 +65,8 @@
       await wait(120 + Math.random() * 120);
       switch (action) {
         case 'serversList': return servers.slice();
-        case 'localInfo': return { granted: true, root: '/storage/emulated/0' };
-        case 'localRequestAccess': return { granted: true, root: '/storage/emulated/0' };
+        case 'localInfo': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
+        case 'localRequestAccess': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
         case 'serverTest':
           if (/fail|bad/i.test(params.baseUrl || '')) throw new Error('无法连接 WebDAV 服务器：连接被拒绝');
           if (params.username === 'bad' || params.password === 'wrong') throw new Error('WebDAV 账号或密码错误，请检查凭据');

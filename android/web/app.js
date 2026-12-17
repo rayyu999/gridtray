@@ -5,8 +5,10 @@
   const svg = inner => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>';
 
   const ICON = {
-    logo: svg('<path fill="currentColor" stroke="none" d="M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z"/>'),
+    logo: svg('<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M3.5,3 H16.5 A1.5,1.5 0 0 1 18,4.5 V6.5 A1.5,1.5 0 0 1 16.5,8 H3.5 A1.5,1.5 0 0 1 2,6.5 V4.5 A1.5,1.5 0 0 1 3.5,3 Z M9,4.5 H11 A1,1 0 0 1 11,6.5 H9 A1,1 0 0 1 9,4.5 Z M5.5,9.5 H18.5 A1.5,1.5 0 0 1 20,11 V13 A1.5,1.5 0 0 1 18.5,14.5 H5.5 A1.5,1.5 0 0 1 4,13 V11 A1.5,1.5 0 0 1 5.5,9.5 Z M11,11 H13 A1,1 0 0 1 13,13 H11 A1,1 0 0 1 11,11 Z M7.5,16 H20.5 A1.5,1.5 0 0 1 22,17.5 V19.5 A1.5,1.5 0 0 1 20.5,21 H7.5 A1.5,1.5 0 0 1 6,19.5 V17.5 A1.5,1.5 0 0 1 7.5,16 Z M13,17.5 H15 A1,1 0 0 1 15,19.5 H13 A1,1 0 0 1 13,17.5 Z"/>'),
     back: svg('<path d="M15 5l-7 7 7 7"/>'),
+    home: svg('<path d="M3.5 11.5L12 4l8.5 7.5"/><path d="M5.5 10v10h13V10"/><path d="M10 20v-5h4v5"/>'),
+    settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
     chevronRight: svg('<path d="M9 6l6 6-6 6"/>'),
     refresh: svg('<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/>'),
     sort: svg('<path d="M4 7h16M4 12h10M4 17h5"/>'),
@@ -90,7 +92,7 @@
     view: 'loading',
     servers: [],
     server: null,
-    localInfo: { granted: false, root: '' },
+    localInfo: { granted: false, root: '', total: 0, free: 0 },
     pendingLocal: false,
     editor: null,
     path: '',
@@ -156,35 +158,71 @@
   const allSelected = () => { const list = sortedEntries(); return list.length > 0 && list.every(e => state.selected.has(e.path)); };
 
   // ---- views ----
-  function renderServers() {
-    if (!state.servers.length) {
-      return `<div class="view"><div class="welcome">
-        <div class="logo">${ICON.logo}</div>
-        <h2>GridTray 格屉</h2>
-        <p>管理本机文件，或连接你的 WebDAV 服务器。</p>
-        <button class="btn primary" data-action="open-local">浏览本机存储</button>
-        <button class="btn ghost" data-action="add-server">添加 WebDAV 服务器</button>
-        <small>也可连接标准 WebDAV 服务</small>
-      </div></div>`;
-    }
-    const localCard = `<div class="server-card" data-action="open-local">
-        <span class="server-ic">${ICON.phone}</span>
-        <span class="server-main"><div class="server-name">本机存储</div><div class="server-url">${state.localInfo.granted ? esc(state.localInfo.root || '内部存储') : '点击授权访问本机文件'}</div></span>
+  function tabbarHtml(active) {
+    const items = [['home', ICON.home, '首页'], ['local', ICON.folder, '本机'], ['settings', ICON.settings, '设置']];
+    return '<nav class="tabbar">' + items.map(([k, ic, label]) =>
+      `<button class="${active === k ? 'on' : ''}" data-action="tab-${k}"${active === k ? ' aria-current="page"' : ''}>${ic}<span>${label}</span></button>`).join('') + '</nav>';
+  }
+
+  function renderHome() {
+    const li = state.localInfo;
+    const hasStats = li.total > 0;
+    const used = hasStats ? Math.max(0, li.total - li.free) : 0;
+    const pct = hasStats ? Math.min(100, Math.round(used / li.total * 100)) : 0;
+    const storageCard = `<div class="storage-card" data-action="open-local">
+        <div class="storage-top">
+          <span class="server-ic">${ICON.phone}</span>
+          <span class="server-main">
+            <div class="server-name">本机存储</div>
+            <div class="server-url">${li.granted ? (hasStats ? `已用 ${fmtSize(used)} / 共 ${fmtSize(li.total)}` : esc(li.root || '内部存储')) : '点击授权访问本机文件'}</div>
+          </span>
+          ${hasStats ? `<span class="storage-pct">${pct}%</span>` : ''}
+        </div>
+        ${hasStats ? `<div class="storage-bar${pct >= 90 ? ' hot' : ''}"><i style="width:${pct}%"></i></div>
+        <div class="storage-foot"><span>剩余 ${fmtSize(li.free)}</span><span>${li.granted ? '点击浏览' : '点击授权'}</span></div>` : ''}
       </div>`;
-    const cards = localCard + state.servers.map(s => `<div class="server-card" data-action="open-server" data-id="${esc(s.id)}">
+    const serverCards = state.servers.map(s => `<div class="server-card" data-action="open-server" data-id="${esc(s.id)}">
         <span class="server-ic">${ICON.server}</span>
         <span class="server-main"><div class="server-name">${esc(s.label)}</div><div class="server-url">${esc(hostOf(s.baseUrl))}${s.username ? ' · ' + esc(s.username) : ''}</div></span>
         <button class="icon-btn" data-action="server-menu" data-id="${esc(s.id)}" aria-label="服务器操作">${ICON.more}</button>
       </div>`).join('');
-    return `<div class="view">
+    return `<div class="view tabbed">
       <header class="topbar">
         <div class="app-brand"><span class="brand-mark">${ICON.logo}</span><div><h1>GridTray</h1><p>格屉 · 文件管理</p></div></div>
         <button class="icon-btn" data-action="add-server" aria-label="添加服务器">${ICON.plus}</button>
       </header>
-      <main class="scroller" id="scroller">
-        <div class="servers">${cards}</div>
+      <main class="scroller home">
+        ${storageCard}
+        <div class="home-h">WebDAV 服务器</div>
+        ${serverCards || '<p class="home-empty">还没有添加 WebDAV 服务器</p>'}
         <button class="big-add" data-action="add-server">${ICON.plus}<span>添加 WebDAV 服务器</span></button>
       </main>
+      ${tabbarHtml('home')}
+    </div>`;
+  }
+
+  function renderSettings() {
+    const sortLabel = ({ name: '名称', size: '大小', mtime: '修改时间', type: '类型' }[state.sortKey] || '名称') + (state.sortDir === 1 ? ' ↑' : ' ↓');
+    return `<div class="view tabbed">
+      <header class="topbar"><div class="title" style="padding-left:8px"><div class="t1">设置</div></div></header>
+      <main class="scroller settings">
+        <div class="home-h">浏览</div>
+        <div class="set-group">
+          <div class="set-row"><span>默认视图</span>
+            <div class="seg seg-inline">
+              <button class="${state.layout === 'list' ? 'sel' : ''}" data-action="set-layout" data-layout="list">列表</button>
+              <button class="${state.layout === 'grid' ? 'sel' : ''}" data-action="set-layout" data-layout="grid">网格</button>
+            </div>
+          </div>
+          <button class="set-row" data-action="open-sort"><span>默认排序</span><span class="set-val">${sortLabel}${ICON.chevronRight}</span></button>
+        </div>
+        <div class="home-h">关于</div>
+        <div class="set-group about">
+          <span class="about-mark">${ICON.logo}</span>
+          <div><b>GridTray 格屉</b><small>本机存储与 WebDAV 文件管理 · 原型 v0.1</small></div>
+        </div>
+      </main>
+      ${tabbarHtml('settings')}
     </div>`;
   }
 
@@ -272,6 +310,7 @@
   function renderFiles() {
     const selecting = state.selecting;
     const local = isLocal();
+    const tabShow = local && !state.path && !selecting;
     const title = state.path ? nameOf(state.path) : (local ? '内部存储' : '根目录');
     const count = state.loadingList || state.listError ? '' : ' · ' + state.entries.length + ' 项';
     const subtitle = (state.server ? state.server.label : '') + count;
@@ -301,13 +340,14 @@
           <button class="act danger" data-action="batch-delete">${ICON.trash}<span>删除</span></button>
         </footer>`
       : `<button class="fab" data-action="open-new" aria-label="新建">${ICON.plus}</button>`;
-    return `<div class="view files${selecting ? ' selecting' : ''}">
+    return `<div class="view files${selecting ? ' selecting' : ''}${tabShow ? ' tabbed' : ''}">
       ${top}
       ${selecting ? '' : `<nav class="crumbs" id="crumbs">${crumbsHtml(state.path, 'crumb', local ? '内部存储' : '根目录')}</nav>`}
       <div id="transfer-root">${selecting ? '' : transferHtml()}</div>
       ${selecting ? '' : `<div class="pull" id="pull">${ICON.refresh}<span>下拉刷新</span></div>`}
       <main class="scroller" id="scroller">${body}</main>
       ${bottom}
+      ${tabShow ? tabbarHtml('local') : ''}
     </div>`;
   }
 
@@ -447,7 +487,8 @@
     let html = '';
     if (state.preview) html = renderPreview();
     else if (state.picker) html = renderPicker();
-    else if (state.view === 'servers') html = renderServers();
+    else if (state.view === 'home') html = renderHome();
+    else if (state.view === 'settings') html = renderSettings();
     else if (state.view === 'editor') html = renderEditor();
     else if (state.view === 'files') html = renderFiles();
     if (state.sheet) html += renderSheet();
@@ -602,8 +643,10 @@
   }
 
   async function refreshLocalInfo() {
-    try { state.localInfo = await api.call('localInfo') || { granted: false, root: '' }; }
-    catch (e) { state.localInfo = { granted: false, root: '' }; }
+    try {
+      const info = await api.call('localInfo') || {};
+      state.localInfo = { granted: !!info.granted, root: info.root || '', total: info.total || 0, free: info.free || 0 };
+    } catch (e) { state.localInfo = { granted: false, root: '', total: 0, free: 0 }; }
   }
   async function openLocal() {
     await refreshLocalInfo();
@@ -662,9 +705,16 @@
 
   function leaveEditor() {
     if (state.editor && state.editor.fromFiles && state.server) state.view = 'files';
-    else state.view = 'servers';
+    else state.view = 'home';
     state.editor = null;
     render();
+  }
+
+  function goHome() {
+    state.view = 'home'; state.server = null; state.entries = []; state.scrollTop = 0;
+    state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null;
+    render();
+    refreshLocalInfo().then(() => { if (state.view === 'home') render(); });
   }
 
   function goBack() {
@@ -673,10 +723,11 @@
     if (state.dialog) { if (!state.dialog.busy) { state.dialog = null; render(); } return true; }
     if (state.sheet) { state.sheet = null; render(); return true; }
     if (state.view === 'editor') { leaveEditor(); return true; }
+    if (state.view === 'settings') { state.view = 'home'; state.scrollTop = 0; render(); return true; }
     if (state.view === 'files') {
       if (state.selecting) { exitSelect(); return true; }
       if (state.path) { enterDir(parentPath(state.path)); return true; }
-      state.view = 'servers'; state.server = null; state.entries = []; state.scrollTop = 0; render(); return true;
+      goHome(); return true;
     }
     return false;
   }
@@ -832,7 +883,7 @@
         toast('已保存「' + saved.label + '」');
         await loadList();
       } else {
-        state.view = 'servers'; state.scrollTop = 0;
+        state.view = 'home'; state.scrollTop = 0;
         render();
         toast('已保存「' + saved.label + '」');
       }
@@ -891,7 +942,7 @@
         await api.call('serverDelete', { id: d.id });
         state.servers = await api.call('serversList');
         state.dialog = null;
-        if (d.fromEditor) { state.view = 'servers'; state.editor = null; state.server = null; state.entries = []; }
+        if (d.fromEditor) { state.view = 'home'; state.editor = null; state.server = null; state.entries = []; }
         render();
         toast('已删除服务器');
       } catch (e) {
@@ -915,17 +966,22 @@
   function handleAction(action, el, e) {
     switch (action) {
       case 'add-server': openEditor(null); break;
+      case 'tab-home': goHome(); break;
+      case 'tab-local': openLocal(); break;
+      case 'tab-settings':
+        if (state.view !== 'settings') {
+          state.view = 'settings'; state.server = null; state.entries = []; state.scrollTop = 0;
+          state.selecting = false; state.selected.clear(); state.preview = null; state.picker = null; state.sheet = null; state.dialog = null;
+          render();
+        }
+        break;
+      case 'set-layout': state.layout = el.dataset.layout === 'grid' ? 'grid' : 'list'; savePrefs(); render(); break;
       case 'open-local': openLocal(); break;
       case 'open-server': { const s = state.servers.find(x => x.id === el.dataset.id); if (s) { state.sheet = null; state.dialog = null; connectServer(s); } break; }
       case 'server-menu': state.sheet = { type: 'server', id: el.dataset.id }; render(); break;
       case 'server-sheet': state.sheet = { type: 'current' }; render(); break;
       case 'edit-current-server': state.sheet = null; if (state.server && !isLocal()) openEditor(state.server, true); break;
-      case 'all-servers': {
-        state.sheet = null; state.preview = null; state.picker = null;
-        state.selecting = false; state.selected.clear();
-        state.server = null; state.entries = []; state.scrollTop = 0; state.view = 'servers';
-        refreshLocalInfo().then(render); render(); break;
-      }
+      case 'all-servers': goHome(); break;
       case 'edit-server': { const s = state.servers.find(x => x.id === el.dataset.id); state.sheet = null; if (s) openEditor(s); break; }
       case 'server-delete': { const s = state.servers.find(x => x.id === el.dataset.id); state.sheet = null; if (s) { state.dialog = { type: 'server-delete', id: s.id, label: s.label }; render(); } break; }
       case 'server-delete-edit': { const ed = state.editor; state.dialog = { type: 'server-delete', id: ed.id, label: ed.label || ed.baseUrl, fromEditor: true }; render(); break; }
@@ -1065,22 +1121,21 @@
 
   api.on('localAccess', info => {
     if (!info) return;
-    state.localInfo = { granted: !!info.granted, root: info.root || state.localInfo.root || '' };
+    state.localInfo = { granted: !!info.granted, root: info.root || state.localInfo.root || '', total: info.total || state.localInfo.total || 0, free: info.free != null ? info.free : state.localInfo.free };
     if (state.pendingLocal) {
       state.pendingLocal = false;
       if (state.localInfo.granted) { state.sheet = null; connectServer(LOCAL); return; }
       toast('未获得本机文件访问权限', 'error');
     }
-    if (state.view === 'servers') render();
+    if (state.view === 'home') render();
   });
 
   async function init() {
     try { state.servers = await api.call('serversList'); }
     catch (e) { toast(e.message || '无法读取服务器列表', 'error'); }
     await refreshLocalInfo();
-    state.view = 'servers';
+    state.view = 'home';
     render();
-    if (state.localInfo.granted) connectServer(LOCAL);
   }
   init();
 })();

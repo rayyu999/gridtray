@@ -65,13 +65,63 @@ public class TiffDecoderTest {
         int diff = 0;
         for (int y = 0; y < 300; y++) for (int x = 0; x < 300; x++) if (got.argb[y * 300 + x] != noise.getRGB(x, y)) diff++;
         check(diff == 0, "LZW noisy pixels differ: " + diff);
+
+        // Bilevel CCITT fax (RLE, G3 T.4 with 2D lines, G4 T.6), width not a multiple of 8,
+        // rows starting black and rows starting white.
+        BufferedImage bin = new BufferedImage(201, 77, BufferedImage.TYPE_BYTE_BINARY);
+        for (int y = 0; y < 77; y++) for (int x = 0; x < 201; x++) {
+            boolean on = (x > 15 + y / 2 && x < 190 - y) || (x + y * 3) % 17 < 3;
+            if ((x / 25 + y / 9) % 2 == 0) on = false;
+            if (y == 0) on = x < 30 && x % 2 == 0;
+            if (on) bin.getRaster().setSample(x, y, 0, 1);
+        }
+        for (String c : new String[]{"CCITT RLE", "CCITT T.4", "CCITT T.6"}) {
+            byte[] bytes = writeImageIo(bin, c);
+            TiffDecoder.Image bif = TiffDecoder.decode(bytes);
+            check(bif.width == 201 && bif.height == 77, c + " size");
+            int bd = 0;
+            for (int y = 0; y < 77; y++) for (int x = 0; x < 201; x++) if (bif.argb[y * bif.width + x] != bin.getRGB(x, y)) bd++;
+            check(bd == 0, c + " pixels differ: " + bd);
+        }
+
+        // Long runs (extended makeup codes up to 2560), all-white and all-black rows, width 1800.
+        BufferedImage wide = new BufferedImage(1800, 24, BufferedImage.TYPE_BYTE_BINARY);
+        for (int y = 0; y < 24; y++) for (int x = 0; x < 1800; x++) {
+            boolean on = y != 5 && y != 6 && (y == 0 || y == 12 ? x >= 1700 : true);
+            if (y == 7) on = x % 2 == 0;
+            if (on) wide.getRaster().setSample(x, y, 0, 1);
+        }
+        for (String c : new String[]{"CCITT RLE", "CCITT T.4", "CCITT T.6"}) {
+            TiffDecoder.Image wi = TiffDecoder.decode(writeImageIo(wide, c));
+            int wd = 0;
+            for (int y = 0; y < 24; y++) for (int x = 0; x < 1800; x++) if (wi.argb[y * wi.width + x] != wide.getRGB(x, y)) wd++;
+            check(wd == 0, c + " wide pixels differ: " + wd);
+        }
+
+        // Tiled RGB: 40x30 image with 16x16 tiles (partial edge tiles), compressed per tile.
+        BufferedImage tileImg = new BufferedImage(40, 30, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < 30; y++) for (int x = 0; x < 40; x++) tileImg.setRGB(x, y, ((x * 6) << 16) | ((y * 8) << 8) | ((x * y) & 255));
+        for (String c : new String[]{"LZW", "PackBits", "ZLib"}) {
+            TiffDecoder.Image ti = TiffDecoder.decode(writeImageIo(tileImg, c, 16, 16));
+            int td = 0;
+            for (int y = 0; y < 30; y++) for (int x = 0; x < 40; x++) if (ti.argb[y * ti.width + x] != tileImg.getRGB(x, y)) td++;
+            check(td == 0, "tiled " + c + " pixels differ: " + td);
+        }
     }
 
     static byte[] writeImageIo(BufferedImage img, String compression) throws Exception {
+        return writeImageIo(img, compression, 0, 0);
+    }
+
+    static byte[] writeImageIo(BufferedImage img, String compression, int tileW, int tileH) throws Exception {
         ImageWriter w = ImageIO.getImageWritersByFormatName("tiff").next();
         ImageWriteParam p = w.getDefaultWriteParam();
         p.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
         p.setCompressionType(compression);
+        if (tileW > 0) {
+            p.setTilingMode(ImageWriteParam.MODE_EXPLICIT);
+            p.setTiling(tileW, tileH, 0, 0);
+        }
         File f = File.createTempFile("gt-tiff-", ".tif");
         f.deleteOnExit();
         try (ImageOutputStream ios = ImageIO.createImageOutputStream(f)) {
@@ -219,12 +269,25 @@ public class TiffDecoderTest {
             }
         }
 
+        // CMYK: naive conversion without ICC profile.
+        {
+            Tiff t = new Tiff(4, 1); t.samples = 4; t.photometric = 5;
+            t.strips.add(new byte[]{0, 0, 0, 0, (byte) 255, 0, 0, 0, 0, 0, 0, (byte) 255, (byte) 128, 0, 0, 64});
+            TiffDecoder.Image img = TiffDecoder.decode(t.build());
+            expectPixel(img, 0, 0, rgb(255, 255, 255));
+            expectPixel(img, 1, 0, rgb(0, 255, 255));
+            expectPixel(img, 2, 0, rgb(0, 0, 0));
+            expectPixel(img, 3, 0, rgb(95, 191, 191));
+        }
+
         // Rejections.
         expectBad(new byte[]{0, 1, 2, 3, 4, 5, 6, 7}, "garbage");
         Tiff ccitt = new Tiff(8, 8); ccitt.compression = 3; ccitt.strips.add(new byte[8]);
-        expectBad(ccitt.build(), "CCITT");
+        expectBad(ccitt.build(), "CCITT on non-bilevel");
         Tiff tiled = new Tiff(8, 8); tiled.tileTag = true; tiled.strips.add(new byte[8]); tiled.rowsPerStrip = 1;
-        expectBad(tiled.build(), "tiled");
+        expectBad(tiled.build(), "tiled without tile length");
+        Tiff jpeg = new Tiff(8, 8); jpeg.compression = 7; jpeg.strips.add(new byte[8]);
+        expectBad(jpeg.build(), "JPEG compression");
     }
 
     static void expectBad(byte[] data, String what) {

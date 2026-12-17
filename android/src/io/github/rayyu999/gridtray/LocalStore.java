@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.Settings;
 
 import org.json.JSONArray;
@@ -34,7 +35,13 @@ final class LocalStore {
     }
 
     static JSONObject info(Context c) {
-        return CredentialStore.json("granted", granted(c), "root", Environment.getExternalStorageDirectory().getAbsolutePath());
+        JSONObject o = CredentialStore.json("granted", granted(c), "root", Environment.getExternalStorageDirectory().getAbsolutePath());
+        try {
+            StatFs sf = new StatFs(Environment.getExternalStorageDirectory().getPath());
+            o.put("total", sf.getTotalBytes());
+            o.put("free", sf.getAvailableBytes());
+        } catch (Exception ignored) { }
+        return o;
     }
 
     static void request(Activity a) {

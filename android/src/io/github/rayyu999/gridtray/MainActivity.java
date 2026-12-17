@@ -34,7 +34,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -153,7 +155,10 @@ public final class MainActivity extends Activity {
         String rel = "";
         for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
         String mime = mimeOf(rel);
-        if ("image/tiff".equals(mime)) return tiffRaw(dav.open(server, rel, null).body);
+        if ("image/tiff".equals(mime)) {
+            WebDavStore.Stream s = dav.open(server, rel, null);
+            return tiffRaw(s.body, parseLong(s.headers == null ? null : s.headers.get("content-length"), -1));
+        }
         boolean text = isText(mime);
         String range = header(request.getRequestHeaders(), "Range");
         WebDavStore.Stream s = dav.open(server, rel, text ? null : range);
@@ -180,7 +185,7 @@ public final class MainActivity extends Activity {
         File f = LocalStore.resolve(rel);
         if (!f.isFile()) return notFound();
         String mime = mimeOf(rel);
-        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f));
+        if ("image/tiff".equals(mime)) return tiffRaw(new FileInputStream(f), f.length());
         boolean text = isText(mime);
         long length = f.length();
         Map<String, String> headers = new HashMap<>();
@@ -227,17 +232,10 @@ public final class MainActivity extends Activity {
     }
 
     // Android and WebView cannot decode TIFF, so decode natively and hand the page a JPEG.
-    private WebResourceResponse tiffRaw(InputStream in) {
+    // Failures return 415 with a short UTF-8 reason that the page shows instead of a generic message.
+    private WebResourceResponse tiffRaw(InputStream in, long hint) {
         try (InputStream src = in) {
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            byte[] chunk = new byte[65536];
-            long total = 0;
-            for (int n; (n = src.read(chunk)) != -1; ) {
-                total += n;
-                if (total > MAX_TIFF_BYTES) throw new IOException("文件过大");
-                buf.write(chunk, 0, n);
-            }
-            TiffDecoder.Image img = TiffDecoder.decode(buf.toByteArray());
+            TiffDecoder.Image img = TiffDecoder.decode(readAll(src, hint));
             Bitmap bmp = Bitmap.createBitmap(img.argb, img.width, img.height, Bitmap.Config.ARGB_8888);
             ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
             bmp.compress(Bitmap.CompressFormat.JPEG, 85, jpeg);
@@ -247,9 +245,42 @@ public final class MainActivity extends Activity {
             headers.put("Content-Length", String.valueOf(out.length));
             headers.put("Cache-Control", "no-store");
             return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
+        } catch (OutOfMemoryError e) {
+            return tiffError("图片过大，内存不足");
         } catch (Exception e) {
-            return new WebResourceResponse("text/plain", "UTF-8", 415, "Unsupported Media Type", null, new ByteArrayInputStream(new byte[0]));
+            String reason = e.getMessage();
+            return tiffError(reason == null || reason.isEmpty() ? "无法解码 TIFF" : reason);
         }
+    }
+
+    private static WebResourceResponse tiffError(String reason) {
+        if (reason.length() > 80) reason = reason.substring(0, 80);
+        return new WebResourceResponse("text/plain", "UTF-8", 415, "Unsupported Media Type", null,
+            new ByteArrayInputStream(reason.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static byte[] readAll(InputStream in, long hint) throws IOException {
+        if (hint > MAX_TIFF_BYTES) throw new IOException("文件过大（超过 " + (MAX_TIFF_BYTES >> 20) + " MB）");
+        // exact-size buffer when the length is known: one copy instead of ByteArrayOutputStream doubling
+        byte[] exact = hint > 0 ? new byte[(int) hint] : null;
+        ByteArrayOutputStream buf = exact == null ? new ByteArrayOutputStream() : null;
+        byte[] chunk = new byte[65536];
+        long total = 0;
+        for (int n; (n = in.read(chunk)) != -1; ) {
+            if (total + n > MAX_TIFF_BYTES) throw new IOException("文件过大（超过 " + (MAX_TIFF_BYTES >> 20) + " MB）");
+            if (exact != null && total + n <= hint) {
+                System.arraycopy(chunk, 0, exact, (int) total, n);
+            } else {
+                if (buf == null) {
+                    buf = new ByteArrayOutputStream((int) Math.max(total, 65536));
+                    if (exact != null) { buf.write(exact, 0, (int) total); exact = null; }
+                }
+                buf.write(chunk, 0, n);
+            }
+            total += n;
+        }
+        if (exact != null) return total == hint ? exact : Arrays.copyOf(exact, (int) total);
+        return buf.toByteArray();
     }
 
     private static final class LimitedInputStream extends InputStream {
