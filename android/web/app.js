@@ -21,6 +21,7 @@
     trash: svg('<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>'),
     close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
     more: svg('<circle fill="currentColor" stroke="none" cx="12" cy="5" r="1.6"/><circle fill="currentColor" stroke="none" cx="12" cy="12" r="1.6"/><circle fill="currentColor" stroke="none" cx="12" cy="19" r="1.6"/>'),
+    phone: svg('<rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10.5 18h3"/>'),
     server: svg('<path d="M5 4h14v6H5zM5 14h14v6H5z"/><path d="M8 7h.01M8 17h.01"/>'),
     folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
     folderPlus: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6M9 14h6"/>'),
@@ -83,11 +84,14 @@
   }
 
   // ---- state ----
+  const LOCAL = { id: 'local', label: '本机存储', baseUrl: '', username: '', local: true };
   const prefs = (() => { try { return JSON.parse(localStorage.getItem('gridtray.prefs') || '{}'); } catch (e) { return {}; } })();
   const state = {
     view: 'loading',
     servers: [],
     server: null,
+    localInfo: { granted: false, root: '' },
+    pendingLocal: false,
     editor: null,
     path: '',
     entries: [],
@@ -147,6 +151,7 @@
       return r * dir;
     });
   }
+  const isLocal = () => !!(state.server && state.server.local);
   const selectedEntries = () => state.entries.filter(e => state.selected.has(e.path));
   const allSelected = () => { const list = sortedEntries(); return list.length > 0 && list.every(e => state.selected.has(e.path)); };
 
@@ -156,12 +161,17 @@
       return `<div class="view"><div class="welcome">
         <div class="logo">${ICON.logo}</div>
         <h2>GridTray 格屉</h2>
-        <p>连接到你的 WebDAV 服务器，随时随地管理文件。</p>
-        <button class="btn primary" data-action="add-server">添加服务器</button>
-        <small>兼容标准 WebDAV 服务</small>
+        <p>管理本机文件，或连接你的 WebDAV 服务器。</p>
+        <button class="btn primary" data-action="open-local">浏览本机存储</button>
+        <button class="btn ghost" data-action="add-server">添加 WebDAV 服务器</button>
+        <small>也可连接标准 WebDAV 服务</small>
       </div></div>`;
     }
-    const cards = state.servers.map(s => `<div class="server-card" data-action="open-server" data-id="${esc(s.id)}">
+    const localCard = `<div class="server-card" data-action="open-local">
+        <span class="server-ic">${ICON.phone}</span>
+        <span class="server-main"><div class="server-name">本机存储</div><div class="server-url">${state.localInfo.granted ? esc(state.localInfo.root || '内部存储') : '点击授权访问本机文件'}</div></span>
+      </div>`;
+    const cards = localCard + state.servers.map(s => `<div class="server-card" data-action="open-server" data-id="${esc(s.id)}">
         <span class="server-ic">${ICON.server}</span>
         <span class="server-main"><div class="server-name">${esc(s.label)}</div><div class="server-url">${esc(hostOf(s.baseUrl))}${s.username ? ' · ' + esc(s.username) : ''}</div></span>
         <button class="icon-btn" data-action="server-menu" data-id="${esc(s.id)}" aria-label="服务器操作">${ICON.more}</button>
@@ -215,10 +225,10 @@
     </div>`;
   }
 
-  function crumbsHtml(path, act) {
+  function crumbsHtml(path, act, rootLabel) {
     const segs = path ? path.split('/').filter(Boolean) : [];
     let acc = '';
-    let html = `<button class="crumb${segs.length ? '' : ' cur'}" data-action="${act}" data-path="">根目录</button>`;
+    let html = `<button class="crumb${segs.length ? '' : ' cur'}" data-action="${act}" data-path="">${rootLabel || '根目录'}</button>`;
     segs.forEach((seg, i) => {
       acc = joinPath(acc, seg);
       html += `<span class="crumb-sep">${ICON.chevronRight}</span><button class="crumb${i === segs.length - 1 ? ' cur' : ''}" data-action="${act}" data-path="${esc(acc)}">${esc(seg)}</button>`;
@@ -261,7 +271,8 @@
 
   function renderFiles() {
     const selecting = state.selecting;
-    const title = state.path ? nameOf(state.path) : '根目录';
+    const local = isLocal();
+    const title = state.path ? nameOf(state.path) : (local ? '内部存储' : '根目录');
     const count = state.loadingList || state.listError ? '' : ' · ' + state.entries.length + ' 项';
     const subtitle = (state.server ? state.server.label : '') + count;
     const top = selecting
@@ -279,11 +290,11 @@
     let body;
     if (state.loadingList) body = skeletonHtml();
     else if (state.listError) body = `<div class="state"><div class="ill">${ICON.cloudOff}</div><h3>无法打开文件夹</h3><p>${esc(state.listError)}</p><button class="btn primary" data-action="refresh">${ICON.refresh}<span>重试</span></button></div>`;
-    else if (!state.entries.length) body = `<div class="state"><div class="ill">${ICON.inbox}</div><h3>这里什么都没有</h3><p>点击右下角的 + 上传文件，或新建一个文件夹。</p><button class="btn ghost" data-action="new-folder">新建文件夹</button></div>`;
+    else if (!state.entries.length) body = `<div class="state"><div class="ill">${ICON.inbox}</div><h3>这里什么都没有</h3><p>${local ? '点击右下角的 + 新建一个文件夹。' : '点击右下角的 + 上传文件，或新建一个文件夹。'}</p><button class="btn ghost" data-action="new-folder">新建文件夹</button></div>`;
     else body = state.layout === 'grid' ? gridHtml(sortedEntries()) : rowsHtml(sortedEntries());
     const bottom = selecting
       ? `<footer class="actionbar">
-          <button class="act" data-action="batch-download">${ICON.download}<span>下载</span></button>
+          ${local ? '' : `<button class="act" data-action="batch-download">${ICON.download}<span>下载</span></button>`}
           <button class="act" data-action="batch-move">${ICON.move}<span>移动</span></button>
           <button class="act" data-action="batch-copy">${ICON.copy}<span>复制</span></button>
           <button class="act" data-action="batch-rename"${state.selected.size === 1 ? '' : ' disabled'}>${ICON.edit}<span>重命名</span></button>
@@ -292,7 +303,7 @@
       : `<button class="fab" data-action="open-new" aria-label="新建">${ICON.plus}</button>`;
     return `<div class="view files${selecting ? ' selecting' : ''}">
       ${top}
-      ${selecting ? '' : `<nav class="crumbs" id="crumbs">${crumbsHtml(state.path, 'crumb')}</nav>`}
+      ${selecting ? '' : `<nav class="crumbs" id="crumbs">${crumbsHtml(state.path, 'crumb', local ? '内部存储' : '根目录')}</nav>`}
       <div id="transfer-root">${selecting ? '' : transferHtml()}</div>
       ${selecting ? '' : `<div class="pull" id="pull">${ICON.refresh}<span>下拉刷新</span></div>`}
       <main class="scroller" id="scroller">${body}</main>
@@ -303,11 +314,13 @@
   function renderPreview() {
     const pv = state.preview, e = pv.entry;
     const url = api.rawUrl(state.server.id, e.path);
+    const local = isLocal();
+    const dl = local ? '' : `<button class="btn primary" data-action="preview-download">${ICON.download}<span>下载到本机</span></button>`;
     const k = kindOf(e.name);
     const sub = KIND_LABEL[k] + (e.size ? ' · ' + fmtSize(e.size) : '');
     let body;
     if (pv.error) {
-      body = `<div class="pv-fallback">${ICON.kind[k]}<p>${esc(pv.error)}</p><button class="btn primary" data-action="preview-download">${ICON.download}<span>下载到本机</span></button></div>`;
+      body = `<div class="pv-fallback">${ICON.kind[k]}<p>${esc(pv.error)}</p>${dl}</div>`;
     } else if (pv.kind === 'image') {
       body = `<div class="pv-stage"><img id="pv-img" src="${url}" alt="${esc(e.name)}"></div>${pv.loading ? `<div class="pv-loading">${ICON.spinner}</div>` : ''}`;
     } else if (pv.kind === 'video') {
@@ -317,13 +330,13 @@
     } else if (pv.kind === 'text') {
       body = pv.loading ? `<div class="pv-loading">${ICON.spinner}</div>` : `<pre class="pv-text">${esc(pv.text != null ? pv.text : '')}</pre>`;
     } else {
-      body = `<div class="pv-fallback">${ICON.kind[k]}<p>此类型暂不支持预览</p><p>${esc([fmtSize(e.size), fmtDate(e.mtime)].filter(Boolean).join(' · '))}</p><button class="btn primary" data-action="preview-download">${ICON.download}<span>下载到本机</span></button></div>`;
+      body = `<div class="pv-fallback">${ICON.kind[k]}<p>此类型暂不支持预览</p><p>${esc([fmtSize(e.size), fmtDate(e.mtime)].filter(Boolean).join(' · '))}</p>${dl}</div>`;
     }
     return `<div class="preview">
       <header class="topbar">
         <button class="icon-btn" data-action="preview-close" aria-label="返回">${ICON.back}</button>
         <div class="title"><div class="t1">${esc(e.name)}</div><div class="t2">${esc(sub)}</div></div>
-        <button class="icon-btn" data-action="preview-download" aria-label="下载">${ICON.download}</button>
+        ${local ? '<span style="width:44px"></span>' : `<button class="icon-btn" data-action="preview-download" aria-label="下载">${ICON.download}</button>`}
       </header>
       <div id="transfer-root">${transferHtml()}</div>
       <div class="pv-body">${body}</div>
@@ -343,7 +356,7 @@
         <button class="icon-btn" data-action="picker-back" aria-label="关闭">${ICON.close}</button>
         <div class="title"><div class="t1">${title}</div></div>
       </header>
-      <nav class="crumbs" id="crumbs">${crumbsHtml(pk.path, 'picker-crumb')}</nav>
+      <nav class="crumbs" id="crumbs">${crumbsHtml(pk.path, 'picker-crumb', isLocal() ? '内部存储' : '根目录')}</nav>
       <main class="scroller" id="scroller">${body}</main>
       <div class="picker-foot"><button class="btn primary" data-action="picker-confirm"${pk.loading ? ' disabled' : ''}>${pk.mode === 'move' ? '移动到此处' : '复制到此处'}</button></div>
     </div>`;
@@ -369,12 +382,15 @@
     } else if (sheet.type === 'current') {
       const s = state.server;
       if (!s) return '';
-      const others = state.servers.filter(x => x.id !== s.id);
-      inner = `<div class="sheet-handle"></div><div class="sheet-h">服务器</div>
-        <div class="acct"><span class="acct-ic">${ICON.server}</span><div><b>${esc(s.label)}</b><small>${esc(hostOf(s.baseUrl))}${s.username ? ' · ' + esc(s.username) : ''}</small></div></div>
+      const local = isLocal();
+      const others = local ? state.servers : state.servers.filter(x => x.id !== s.id);
+      const sub = local ? (state.localInfo.root || '内部存储') : (hostOf(s.baseUrl) + (s.username ? ' · ' + esc(s.username) : ''));
+      inner = `<div class="sheet-handle"></div><div class="sheet-h">存储位置</div>
+        <div class="acct"><span class="acct-ic">${local ? ICON.phone : ICON.server}</span><div><b>${esc(s.label)}</b><small>${esc(sub)}</small></div></div>
         ${others.length ? `<div class="sheet-list">` + others.map(o => `<button class="opt" data-action="open-server" data-id="${esc(o.id)}">${ICON.server}<span class="grow"><b>${esc(o.label)}</b><small>${esc(hostOf(o.baseUrl))}${o.username ? ' · ' + esc(o.username) : ''}</small></span></button>`).join('') + `</div>` : ''}
         <div class="sheet-list">
-          <button class="opt big" data-action="edit-current-server">${ICON.edit}<span class="grow"><b>编辑此服务器</b></span></button>
+          ${local ? '' : `<button class="opt big" data-action="open-local">${ICON.phone}<span class="grow"><b>本机存储</b></span></button>
+          <button class="opt big" data-action="edit-current-server">${ICON.edit}<span class="grow"><b>编辑此服务器</b></span></button>`}
           <button class="opt big" data-action="all-servers">${ICON.server}<span class="grow"><b>管理服务器</b></span></button>
           <button class="opt big" data-action="add-server">${ICON.plus}<span class="grow"><b>添加服务器</b></span></button>
         </div>`;
@@ -583,6 +599,25 @@
       toast(err.message || '刷新失败', 'error');
       render();
     }
+  }
+
+  async function refreshLocalInfo() {
+    try { state.localInfo = await api.call('localInfo') || { granted: false, root: '' }; }
+    catch (e) { state.localInfo = { granted: false, root: '' }; }
+  }
+  async function openLocal() {
+    await refreshLocalInfo();
+    if (!state.localInfo.granted) {
+      try { await api.call('localRequestAccess'); }
+      catch (e) { toast(e.message || '无法请求文件访问权限', 'error'); return; }
+      state.pendingLocal = true;
+      render();
+      toast('请允许 GridTray 访问本机文件');
+      return;
+    }
+    state.pendingLocal = false;
+    state.sheet = null;
+    connectServer(LOCAL);
   }
 
   function connectServer(s) {
@@ -880,15 +915,16 @@
   function handleAction(action, el, e) {
     switch (action) {
       case 'add-server': openEditor(null); break;
+      case 'open-local': openLocal(); break;
       case 'open-server': { const s = state.servers.find(x => x.id === el.dataset.id); if (s) { state.sheet = null; state.dialog = null; connectServer(s); } break; }
       case 'server-menu': state.sheet = { type: 'server', id: el.dataset.id }; render(); break;
       case 'server-sheet': state.sheet = { type: 'current' }; render(); break;
-      case 'edit-current-server': state.sheet = null; if (state.server) openEditor(state.server, true); break;
+      case 'edit-current-server': state.sheet = null; if (state.server && !isLocal()) openEditor(state.server, true); break;
       case 'all-servers': {
         state.sheet = null; state.preview = null; state.picker = null;
         state.selecting = false; state.selected.clear();
         state.server = null; state.entries = []; state.scrollTop = 0; state.view = 'servers';
-        render(); break;
+        refreshLocalInfo().then(render); render(); break;
       }
       case 'edit-server': { const s = state.servers.find(x => x.id === el.dataset.id); state.sheet = null; if (s) openEditor(s); break; }
       case 'server-delete': { const s = state.servers.find(x => x.id === el.dataset.id); state.sheet = null; if (s) { state.dialog = { type: 'server-delete', id: s.id, label: s.label }; render(); } break; }
@@ -927,10 +963,13 @@
         render();
         break;
       }
-      case 'open-new': state.sheet = { type: 'new' }; render(); break;
-      case 'upload': state.sheet = null; render(); pickUpload(); break;
+      case 'open-new':
+        if (isLocal()) { state.dialog = { type: 'newfolder', value: '' }; render(); }
+        else { state.sheet = { type: 'new' }; render(); }
+        break;
+      case 'upload': if (isLocal()) break; state.sheet = null; render(); pickUpload(); break;
       case 'new-folder': state.sheet = null; state.dialog = { type: 'newfolder', value: '' }; render(); break;
-      case 'batch-download': startDownload(selectedEntries().map(e => e.path)); break;
+      case 'batch-download': if (!isLocal()) startDownload(selectedEntries().map(e => e.path)); break;
       case 'batch-move': openPicker('move'); break;
       case 'batch-copy': openPicker('copy'); break;
       case 'batch-rename': { const sel = selectedEntries(); if (sel.length === 1) { state.dialog = { type: 'rename', entry: sel[0] }; render(); } break; }
@@ -941,7 +980,7 @@
       case 'picker-retry': if (state.picker) loadPicker(state.picker.path); break;
       case 'picker-confirm': confirmPicker(); break;
       case 'preview-close': state.preview = null; previewToken++; render(); break;
-      case 'preview-download': if (state.preview) startDownload([state.preview.entry.path]); break;
+      case 'preview-download': if (state.preview && !isLocal()) startDownload([state.preview.entry.path]); break;
       case 'dialog-cancel': if (state.dialog && !state.dialog.busy) { state.dialog = null; render(); } break;
       case 'dialog-confirm': confirmDialog(); break;
       case 'overlay-close':
@@ -1024,11 +1063,24 @@
     } else toast(`已下载 ${p.saved} 个文件`);
   });
 
+  api.on('localAccess', info => {
+    if (!info) return;
+    state.localInfo = { granted: !!info.granted, root: info.root || state.localInfo.root || '' };
+    if (state.pendingLocal) {
+      state.pendingLocal = false;
+      if (state.localInfo.granted) { state.sheet = null; connectServer(LOCAL); return; }
+      toast('未获得本机文件访问权限', 'error');
+    }
+    if (state.view === 'servers') render();
+  });
+
   async function init() {
     try { state.servers = await api.call('serversList'); }
     catch (e) { toast(e.message || '无法读取服务器列表', 'error'); }
+    await refreshLocalInfo();
     state.view = 'servers';
     render();
+    if (state.localInfo.granted) connectServer(LOCAL);
   }
   init();
 })();

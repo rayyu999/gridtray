@@ -25,7 +25,9 @@ import android.widget.FrameLayout;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -134,10 +136,15 @@ public final class MainActivity extends Activity {
         return new WebResourceResponse(type, "UTF-8", 200, "OK", headers, getAssets().open(file));
     }
 
+    private static boolean isLocal(JSONObject msg) {
+        return LocalStore.ID.equals(msg.optString("serverId"));
+    }
+
     private WebResourceResponse raw(WebResourceRequest request) throws IOException {
         Uri uri = request.getUrl();
         List<String> parts = uri.getPathSegments(); // ["raw", serverId, path...]
         if (parts.size() < 3) return notFound();
+        if (LocalStore.ID.equals(parts.get(1))) return localRaw(request, parts);
         CredentialStore.Server server = store.get(parts.get(1));
         if (server == null) return notFound();
         String rel = "";
@@ -161,6 +168,57 @@ public final class MainActivity extends Activity {
         String cl = s.headers.get("content-length");
         if (cl != null) headers.put("Content-Length", cl);
         return new WebResourceResponse(mime, null, s.status, s.status == 206 ? "Partial Content" : "OK", headers, s.body);
+    }
+
+    private WebResourceResponse localRaw(WebResourceRequest request, List<String> parts) throws IOException {
+        String rel = "";
+        for (int i = 2; i < parts.size(); i++) rel = RemoteEntry.join(rel, parts.get(i));
+        File f = LocalStore.resolve(rel);
+        if (!f.isFile()) return notFound();
+        String mime = mimeOf(rel);
+        boolean text = isText(mime);
+        long length = f.length();
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Accept-Ranges", "bytes");
+        headers.put("Cache-Control", "no-store");
+        if (text) {
+            long limit = Math.min(length, MAX_TEXT_BYTES);
+            headers.put("Content-Length", String.valueOf(limit));
+            InputStream in = new FileInputStream(f);
+            return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers,
+                length <= MAX_TEXT_BYTES ? in : new LimitedInputStream(in, limit));
+        }
+        long start = 0, end = length - 1;
+        int status = 200;
+        String reason = "OK";
+        String range = header(request.getRequestHeaders(), "Range");
+        if (range != null && range.startsWith("bytes=")) {
+            String spec = range.substring(6).trim();
+            int comma = spec.indexOf(',');
+            if (comma >= 0) spec = spec.substring(0, comma).trim();
+            int dash = spec.indexOf('-');
+            try {
+                if (dash > 0) {
+                    start = Long.parseLong(spec.substring(0, dash));
+                    String e = spec.substring(dash + 1);
+                    if (!e.isEmpty()) end = Math.min(Long.parseLong(e), length - 1);
+                } else if (dash == 0) {
+                    start = Math.max(0, length - Long.parseLong(spec.substring(1)));
+                }
+            } catch (NumberFormatException ignored) { start = 0; end = length - 1; }
+            if (start < 0) start = 0;
+            if (length == 0 || start >= length || start > end) {
+                return new WebResourceResponse(mime, null, 416, "Range Not Satisfiable", headers, new ByteArrayInputStream(new byte[0]));
+            }
+            status = 206;
+            reason = "Partial Content";
+            headers.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
+        }
+        long len = length == 0 ? 0 : end - start + 1;
+        headers.put("Content-Length", String.valueOf(len));
+        InputStream in = new FileInputStream(f);
+        if (start > 0 && in.skip(start) != start) { in.close(); return notFound(); }
+        return new WebResourceResponse(mime, null, status, reason, headers, new LimitedInputStream(in, len));
     }
 
     private static final class LimitedInputStream extends InputStream {
@@ -267,6 +325,8 @@ public final class MainActivity extends Activity {
             String action = msg.getString("action");
             if ("pickUpload".equals(action)) { startUploadPicker(msg, rid); return; }
             if ("pickDownloadDir".equals(action)) { startDownloadPicker(msg, rid); return; }
+            if ("localInfo".equals(action)) { reply(rid, LocalStore.info(this)); return; }
+            if ("localRequestAccess".equals(action)) { LocalStore.request(this); reply(rid, LocalStore.info(this)); return; }
             final String frid = rid;
             net.execute(() -> handleWorker(action, msg, frid));
         } catch (Exception e) {
@@ -308,6 +368,7 @@ public final class MainActivity extends Activity {
                     reply(rid, CredentialStore.json());
                     break;
                 case "list": {
+                    if (isLocal(msg)) { reply(rid, LocalStore.list(this, msg.optString("path"))); break; }
                     CredentialStore.Server s = server(msg);
                     List<RemoteEntry> entries = dav.listDir(s, msg.optString("path"));
                     JSONArray arr = new JSONArray();
@@ -320,20 +381,27 @@ public final class MainActivity extends Activity {
                     break;
                 }
                 case "mkdir":
-                    dav.mkdir(server(msg), msg.getString("path"));
+                    if (isLocal(msg)) LocalStore.mkdir(this, msg.getString("path"));
+                    else dav.mkdir(server(msg), msg.getString("path"));
                     reply(rid, CredentialStore.json());
                     break;
                 case "move":
-                    dav.move(server(msg), msg.getString("from"), msg.getString("to"));
+                    if (isLocal(msg)) LocalStore.move(this, msg.getString("from"), msg.getString("to"));
+                    else dav.move(server(msg), msg.getString("from"), msg.getString("to"));
                     reply(rid, CredentialStore.json());
                     break;
                 case "copy":
-                    dav.copy(server(msg), msg.getString("from"), msg.getString("to"));
+                    if (isLocal(msg)) LocalStore.copy(this, msg.getString("from"), msg.getString("to"));
+                    else dav.copy(server(msg), msg.getString("from"), msg.getString("to"));
                     reply(rid, CredentialStore.json());
                     break;
                 case "delete": {
-                    CredentialStore.Server s = server(msg);
                     JSONArray paths = msg.getJSONArray("paths");
+                    if (isLocal(msg)) {
+                        reply(rid, CredentialStore.json("failed", LocalStore.delete(this, paths)));
+                        break;
+                    }
+                    CredentialStore.Server s = server(msg);
                     JSONArray failed = new JSONArray();
                     for (int i = 0; i < paths.length(); i++) {
                         String path = paths.getString(i);
@@ -504,6 +572,18 @@ public final class MainActivity extends Activity {
             failed.put(CredentialStore.json("name", "", "error", message(e)));
         }
         event("downloadDone", CredentialStore.json("saved", saved, "failed", failed));
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (closed) return;
+        if (port == null) return;
+        event("localAccess", LocalStore.info(this));
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == LocalStore.REQ_PERMISSION) event("localAccess", LocalStore.info(this));
     }
 
     @Override public void onBackPressed() {
