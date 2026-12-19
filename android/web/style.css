@@ -276,6 +276,22 @@ button.set-row:active { background: var(--surface-2); }
 .row2 .btn { flex: 1; }
 .danger-zone { margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
 .danger-zone .btn { width: 100%; }
+.scan-field { gap: 8px; }
+.scan-btn { width: 100%; }
+.scan-btn:disabled { opacity: .6; }
+.scan-results { display: flex; flex-direction: column; gap: 10px; }
+.scan-results:empty { display: none; }
+.scan-list { display: flex; flex-direction: column; gap: 10px; }
+.scan-device {
+  display: flex; flex-direction: column; overflow: hidden;
+  border: 1.5px solid var(--line); border-radius: var(--r-md); background: var(--surface);
+}
+button.scan-device { flex-direction: row; align-items: center; gap: 12px; width: 100%; padding: 10px 12px; text-align: left; }
+button.scan-device:active, .scan-share:active { background: var(--surface-2); }
+.scan-device-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 10px 12px 6px; }
+.scan-device-head b { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scan-device-head span { flex: none; font-size: 12px; color: var(--text-3); }
+.scan-share { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 12px; text-align: left; border-top: 1px solid var(--line); }
 
 /* ---- Files: crumbs, pull, transfer ---- */
 .crumbs {

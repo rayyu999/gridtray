@@ -47,6 +47,7 @@
     eye: svg('<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>'),
     eyeOff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A9.8 9.8 0 0 1 12 6c6 0 10 6 10 6a16 16 0 0 1-3.3 3.9"/><path d="M6.5 8.5A16 16 0 0 0 2 12s4 6 10 6a9.7 9.7 0 0 0 4.2-.9"/>'),
     spinner: svg('<path d="M12 3a9 9 0 1 0 9 9" stroke-width="2.2"/>'),
+    scan: svg('<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="2.5"/><path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6"/>'),
     star: svg('<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9 6.8 19.6l1-5.8L3.5 9.7l5.9-.9z"/>'),
     starFill: svg('<path fill="currentColor" stroke="none" d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9 6.8 19.6l1-5.8L3.5 9.7l5.9-.9z"/>'),
     tag: svg('<path d="M3.5 12.2V4.5a1 1 0 0 1 1-1h7.7l8.3 8.3a1.4 1.4 0 0 1 0 2l-6.7 6.7a1.4 1.4 0 0 1-2 0z"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>'),
@@ -432,6 +433,11 @@
               <button type="button" class="${smb ? 'sel' : ''}" data-action="set-conn-type" data-type="smb">局域网共享 (SMB)</button>
             </div>
           </div>
+          ${smb ? `<div class="field scan-field">
+            <button type="button" class="btn ghost scan-btn" id="scan-btn" data-action="scan-lan">${scanBtnLabel(ed)}</button>
+            <small>查找同一 Wi-Fi 下的 SMB 设备与共享；需要登录的设备可先填写用户名和密码再扫描</small>
+            <div id="scan-results" class="scan-results">${scanResultsHtml()}</div>
+          </div>` : ''}
           <label class="field"><span>${smb ? '共享地址' : '服务器地址'}</span>
             <input class="input" id="f-url" type="${smb ? 'text' : 'url'}" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${smb ? 'smb://192.168.1.10/share' : 'https://cloud.example.com/dav'}" value="${esc(ed.baseUrl)}">
             <small>${smb ? '填写局域网共享地址，例如 smb://192.168.1.10/share 或 \\\\192.168.1.10\\share' : '填写 WebDAV 根地址'}</small>
@@ -1187,6 +1193,99 @@
   }
 
   // ---- server form ----
+  function syncEditorDraft() {
+    const ed = state.editor; if (!ed) return;
+    const val = id => { const f = document.getElementById(id); return f ? f.value : ''; };
+    ed.baseUrl = val('f-url').trim(); ed.username = val('f-user').trim(); ed.label = val('f-label').trim();
+    if (document.getElementById('f-pass')) ed.passDraft = val('f-pass');
+  }
+  function scanBtnLabel(ed) {
+    const sc = ed && ed.scan;
+    if (sc && sc.busy) return `<span class="spin">${ICON.spinner}</span><span>正在扫描…</span>`;
+    return `${ICON.scan}<span>${sc && sc.done ? '重新扫描' : '扫描局域网'}</span>`;
+  }
+  function scanResultsHtml() {
+    const ed = state.editor;
+    const sc = ed && ed.scan;
+    if (!sc) return '';
+    if (sc.busy) return `<div class="result busy"><span class="spin">${ICON.spinner}</span><div><b>正在扫描局域网…</b><span>正在查找 SMB 设备与共享</span></div></div>`;
+    if (sc.error) return `<div class="result bad">${ICON.warn}<div><b>扫描失败</b><span>${esc(sc.error)}</span></div></div>`;
+    if (!sc.devices.length) return `<div class="result"><div><b>未发现设备</b><span>请确认手机与设备在同一 Wi-Fi，或手动填写共享地址。</span></div></div>`;
+    return '<div class="scan-list">' + sc.devices.map(d => {
+      const title = d.name || 'SMB 设备';
+      if (!d.shares || !d.shares.length) {
+        return `<button type="button" class="scan-device" data-action="pick-scan-host" data-host="${esc(d.host)}" data-name="${esc(d.name || '')}">
+          <span class="row-icon t-other">${ICON.server}</span>
+          <span class="row-main"><span class="row-name">${esc(title)}</span><span class="row-meta">${esc(d.host)} · 点击填入地址</span></span>
+          <span class="row-chev">${ICON.chevronRight}</span>
+        </button>`;
+      }
+      return `<div class="scan-device">
+        <div class="scan-device-head"><b>${esc(title)}</b><span>${esc(d.host)}</span></div>
+        ${d.shares.map(sh => `<button type="button" class="scan-share" data-action="pick-scan-share" data-host="${esc(d.host)}" data-share="${esc(sh.name)}" data-device="${esc(d.name || '')}">
+          <span class="row-icon t-folder">${ICON.folder}</span>
+          <span class="row-main"><span class="row-name">${esc(sh.name)}</span>${sh.remark ? `<span class="row-meta">${esc(sh.remark)}</span>` : ''}</span>
+          <span class="row-chev">${ICON.chevronRight}</span>
+        </button>`).join('')}
+      </div>`;
+    }).join('') + '</div>';
+  }
+  function renderScanArea() {
+    const ed = state.editor;
+    const btn = document.getElementById('scan-btn');
+    const box = document.getElementById('scan-results');
+    if (!ed || !btn || !box) return;
+    const busy = !!(ed.scan && ed.scan.busy);
+    btn.disabled = busy;
+    btn.innerHTML = scanBtnLabel(ed);
+    box.innerHTML = scanResultsHtml();
+  }
+  async function scanLan() {
+    const ed = state.editor;
+    if (!ed || ed.busy || (ed.scan && ed.scan.busy)) return;
+    syncEditorDraft();
+    const params = { username: ed.username };
+    const passEl = document.getElementById('f-pass');
+    const pass = passEl ? passEl.value : '';
+    if (pass !== '') params.password = pass;
+    else if (ed.id && ed.hasPassword) params.id = ed.id;
+    ed.scan = { busy: true, done: false, error: '', devices: [] };
+    renderScanArea();
+    try {
+      const devices = await api.call('lanScan', params);
+      if (state.editor !== ed) return;
+      ed.scan = { busy: false, done: true, error: '', devices: Array.isArray(devices) ? devices : [] };
+    } catch (err) {
+      if (state.editor !== ed) return;
+      ed.scan = { busy: false, done: false, error: (err && err.message) || '扫描失败', devices: [] };
+    }
+    renderScanArea();
+  }
+  function pickScanShare(host, share, device) {
+    const ed = state.editor;
+    const urlEl = document.getElementById('f-url');
+    if (!ed || !urlEl) return;
+    const url = 'smb://' + host + '/' + share;
+    urlEl.value = url; ed.baseUrl = url;
+    const labelEl = document.getElementById('f-label');
+    if (labelEl && !labelEl.value.trim()) { const label = device || share; labelEl.value = label; ed.label = label; }
+    feedback('', '', '');
+    urlEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    toast('已填入共享「' + share + '」');
+  }
+  function pickScanHost(host, device) {
+    const ed = state.editor;
+    const urlEl = document.getElementById('f-url');
+    if (!ed || !urlEl) return;
+    const url = 'smb://' + host + '/';
+    urlEl.value = url; ed.baseUrl = url;
+    const labelEl = document.getElementById('f-label');
+    if (labelEl && !labelEl.value.trim() && device) { labelEl.value = device; ed.label = device; }
+    feedback('', '', '');
+    urlEl.focus();
+    try { urlEl.setSelectionRange(url.length, url.length); } catch (err) { }
+    toast('已填入地址，请补充共享名');
+  }
   function editorParams() {
     const ed = state.editor;
     const passwordEl = document.getElementById('f-pass');
@@ -1478,12 +1577,14 @@
         break;
       }
       case 'test-server': testServer(); break;
+      case 'scan-lan': scanLan(); break;
+      case 'pick-scan-share': pickScanShare(el.dataset.host, el.dataset.share, el.dataset.device); break;
+      case 'pick-scan-host': pickScanHost(el.dataset.host, el.dataset.name); break;
       case 'set-conn-type': {
         const ed = state.editor; if (!ed || ed.busy || ed.type === el.dataset.type) break;
-        const val = id => { const f = document.getElementById(id); return f ? f.value : ''; };
-        ed.baseUrl = val('f-url').trim(); ed.username = val('f-user').trim(); ed.label = val('f-label').trim();
-        ed.passDraft = val('f-pass');
+        syncEditorDraft();
         ed.type = el.dataset.type;
+        ed.scan = null;
         render();
         break;
       }
@@ -1542,8 +1643,8 @@
 
   function openEditor(server, fromFiles) {
     state.editor = server
-      ? { id: server.id, label: server.label, baseUrl: server.baseUrl, username: server.username, type: server.type || 'webdav', hasPassword: server.hasPassword, passDraft: '', fromFiles: !!fromFiles }
-      : { id: '', label: '', baseUrl: '', username: '', type: 'webdav', hasPassword: false, passDraft: '', fromFiles: false };
+      ? { id: server.id, label: server.label, baseUrl: server.baseUrl, username: server.username, type: server.type || 'webdav', hasPassword: server.hasPassword, passDraft: '', fromFiles: !!fromFiles, scan: null }
+      : { id: '', label: '', baseUrl: '', username: '', type: 'webdav', hasPassword: false, passDraft: '', fromFiles: false, scan: null };
     state.view = 'editor'; state.sheet = null; state.dialog = null; state.scrollTop = 0;
     render();
   }

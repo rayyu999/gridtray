@@ -41,6 +41,7 @@ final class SmbCrypto {
         byte[] targetInfo;      // AV pairs from the server, may be empty
         int flags;
         long timestamp;         // FILETIME from MsvAvTimestamp, or 0
+        String serverName = ""; // NetBIOS/DNS computer name advertised in target info, or ""
     }
 
     static final class Auth {
@@ -226,14 +227,21 @@ final class SmbCrypto {
             c.targetInfo = new byte[0];
         }
         int p = 0;
+        String nbName = "", dnsName = "";
         while (p + 4 <= c.targetInfo.length) {
             int id = getShort(c.targetInfo, p);
             int len = getShort(c.targetInfo, p + 2);
             p += 4;
             if (id == 0 || p + len > c.targetInfo.length) break;
             if (id == 7 && len == 8) c.timestamp = getLong(c.targetInfo, p); // MsvAvTimestamp
+            if ((id == 1 || id == 3) && len > 0 && len <= 512 && (len & 1) == 0) { // MsvAvNbComputerName / MsvAvDnsComputerName
+                String name = new String(c.targetInfo, p, len, StandardCharsets.UTF_16LE).replace("\0", "").trim();
+                if (name.length() > 64) name = name.substring(0, 64);
+                if (id == 1) nbName = name; else dnsName = name;
+            }
             p += len;
         }
+        c.serverName = !nbName.isEmpty() ? nbName : dnsName;
         return c;
     }
 

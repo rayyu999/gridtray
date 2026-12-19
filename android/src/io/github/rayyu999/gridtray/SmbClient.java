@@ -2,6 +2,7 @@ package io.github.rayyu999.gridtray;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
@@ -210,6 +211,7 @@ final class SmbClient implements Closeable {
     private long messageId;
     private byte[] signingKey;
     private boolean signRequests;
+    private String serverName = "";
     private boolean closed;
 
     private SmbClient(Socket socket, Target target) throws IOException {
@@ -220,11 +222,15 @@ final class SmbClient implements Closeable {
     }
 
     static SmbClient connect(String url, String username, String password) throws IOException {
+        return connect(url, username, password, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+    }
+
+    private static SmbClient connect(String url, String username, String password, int connectTimeoutMs, int readTimeoutMs) throws IOException {
         Target t = parseUrl(url);
         Socket sock = new Socket();
         try {
-            sock.connect(new InetSocketAddress(t.host, t.port), CONNECT_TIMEOUT_MS);
-            sock.setSoTimeout(READ_TIMEOUT_MS);
+            sock.connect(new InetSocketAddress(t.host, t.port), connectTimeoutMs);
+            sock.setSoTimeout(readTimeoutMs);
             sock.setTcpNoDelay(true);
         } catch (IOException e) {
             try { sock.close(); } catch (Exception ignored) { }
@@ -410,7 +416,9 @@ final class SmbClient implements Closeable {
         long sid = r.sessionId;
         if (sid == 0) throw new IOException("SMB 服务器响应异常");
         byte[] type2 = SmbCrypto.extractNtlm(securityBuffer(r.body));
-        SmbCrypto.Auth auth = SmbCrypto.ntlmType3(username, password, SmbCrypto.parseType2(type2));
+        SmbCrypto.Challenge challenge = SmbCrypto.parseType2(type2);
+        serverName = challenge.serverName;
+        SmbCrypto.Auth auth = SmbCrypto.ntlmType3(username, password, challenge);
         Resp r2 = sessionSetup(SmbCrypto.spnegoResp(auth.type3), sid, securityMode);
         if (r2.status != STATUS_SUCCESS) throw authError(r2.status);
         applySessionFlags(r2, auth.sessionKey);
@@ -460,7 +468,8 @@ final class SmbClient implements Closeable {
             throw new IOException("共享不存在或无权访问：" + target.share);
         }
         if (r.status != STATUS_SUCCESS) throw statusError(r.status, "无法访问共享");
-        if (r.body.length < 3 || r.body[2] != 1) throw new IOException("目标不是文件共享：" + target.share);
+        boolean ipc = "IPC$".equalsIgnoreCase(target.share);
+        if (r.body.length < 3 || (r.body[2] != 1 && !(ipc && r.body[2] == 2))) throw new IOException("目标不是文件共享：" + target.share);
         treeId = r.treeId;
     }
 
@@ -581,6 +590,240 @@ final class SmbClient implements Closeable {
     private static final class Attr {
         boolean folder;
         long size;
+    }
+
+    // ---- srvsvc share enumeration (DCE/RPC over \\host\IPC$\\srvsvc) ----
+
+    static final class Share {
+        final String name;
+        final int type;
+        final String remark;
+
+        Share(String name, int type, String remark) {
+            this.name = name; this.type = type; this.remark = remark;
+        }
+    }
+
+    static final class ShareListing {
+        final String serverName;
+        final List<Share> shares;
+
+        ShareListing(String serverName, List<Share> shares) {
+            this.serverName = serverName == null ? "" : serverName;
+            this.shares = shares;
+        }
+    }
+
+    /** Connects to IPC$ and asks srvsvc for the share list; throws if auth, IPC$ or the pipe is unavailable. */
+    static ShareListing listShares(String host, int port, String username, String password) throws IOException {
+        String url = "smb://" + host + ":" + port + "/IPC$";
+        try (SmbClient c = connect(url, username, password, 4000, 8000)) {
+            return new ShareListing(c.serverName, c.rpcListShares(host));
+        }
+    }
+
+    /** NEGOTIATE + first NTLM step (no credentials sent) to read the computer name from the Type 2 challenge. */
+    static String probeServerName(String host, int port, int timeoutMs) {
+        Target t = new Target(host, port, "IPC$", "", "smb://" + host + ":" + port + "/IPC$");
+        Socket sock = new Socket();
+        SmbClient c = null;
+        try {
+            sock.connect(new InetSocketAddress(host, port), timeoutMs);
+            sock.setSoTimeout(timeoutMs);
+            sock.setTcpNoDelay(true);
+            c = new SmbClient(sock, t);
+            c.negotiate();
+            Resp r = c.sessionSetup(SmbCrypto.spnegoInit(SmbCrypto.ntlmType1()), 0, c.signRequests ? 2 : 1);
+            if (r.status != STATUS_MORE_PROCESSING_REQUIRED || r.body.length < 8) return "";
+            byte[] type2 = SmbCrypto.extractNtlm(securityBuffer(r.body));
+            return SmbCrypto.parseType2(type2).serverName;
+        } catch (IOException | RuntimeException e) {
+            return "";
+        } finally {
+            if (c != null) c.close();
+            else try { sock.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private List<Share> rpcListShares(String host) throws IOException {
+        Resp cr = createReq("srvsvc", FILE_READ_DATA | FILE_WRITE_DATA, FILE_OPEN, 0, 0);
+        if (cr.status != STATUS_SUCCESS) throw statusError(cr.status, "无法枚举共享");
+        byte[] fid = fileId(cr, null, null);
+        try {
+            PipeReader pipe = new PipeReader(fid);
+            byte[] bind = dceBind();
+            writeChunk(fid, 0, bind, bind.length);
+            checkBindAck(pipe.readPdu());
+            byte[] req = dceRequest(2, 15, shareEnumStub("\\\\" + host));
+            writeChunk(fid, 0, req, req.length);
+            ByteArrayOutputStream stub = new ByteArrayOutputStream();
+            while (true) {
+                byte[] pdu = pipe.readPdu();
+                if (pdu.length < 16 || pdu[0] != 5) throw new IOException("SMB 服务器响应异常");
+                int ptype = pdu[2] & 0xff;
+                if (ptype == 3) throw dceFault(pdu);
+                if (ptype != 2 || pdu.length < 24) throw new IOException("SMB 服务器响应异常");
+                int authLen = getShort(pdu, 10);
+                int end = pdu.length - (authLen > 0 ? authLen + 8 : 0);
+                if (end < 24) throw new IOException("SMB 服务器响应异常");
+                stub.write(pdu, 24, end - 24);
+                if ((pdu[3] & 0x02) != 0) break; // PFC_LAST_FRAG
+            }
+            return parseShares(stub.toByteArray());
+        } finally {
+            closeQuietly(fid);
+        }
+    }
+
+    // Buffers named pipe reads so partial/coalesced SMB READs still yield whole DCE/RPC PDUs.
+    private final class PipeReader {
+        private final byte[] fid;
+        private byte[] buf = new byte[0];
+        private int pos;
+
+        PipeReader(byte[] fid) { this.fid = fid; }
+
+        byte[] readPdu() throws IOException {
+            while (true) {
+                int avail = buf.length - pos;
+                if (avail >= 16) {
+                    int fragLen = getShort(buf, pos + 8);
+                    if (fragLen < 16 || fragLen > 1024 * 1024) throw new IOException("SMB 服务器响应异常");
+                    if (avail >= fragLen) {
+                        byte[] pdu = Arrays.copyOfRange(buf, pos, pos + fragLen);
+                        pos += fragLen;
+                        if (pos >= buf.length) { buf = new byte[0]; pos = 0; }
+                        return pdu;
+                    }
+                }
+                byte[] chunk = readChunk(fid, 0, 65536);
+                if (chunk.length == 0) throw new IOException("无法枚举共享");
+                int keep = buf.length - pos;
+                byte[] next = new byte[keep + chunk.length];
+                System.arraycopy(buf, pos, next, 0, keep);
+                System.arraycopy(chunk, 0, next, keep, chunk.length);
+                buf = next;
+                pos = 0;
+            }
+        }
+    }
+
+    private static final byte[] SRVS_UUID = {
+        (byte) 0xC8, 0x4F, 0x32, 0x4B, 0x70, 0x16, (byte) 0xD3, 0x01,
+        0x12, 0x78, 0x5A, 0x47, (byte) 0xBF, 0x6E, (byte) 0xE1, (byte) 0x88
+    };
+    private static final byte[] NDR_UUID = {
+        0x04, 0x5D, (byte) 0x88, (byte) 0x8A, (byte) 0xEB, 0x1C, (byte) 0xC9, 0x11,
+        (byte) 0x9F, (byte) 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60
+    };
+
+    private static byte[] dceBind() {
+        byte[] p = new byte[72];
+        p[0] = 5; p[1] = 0; p[2] = 11; p[3] = 3; p[4] = 0x10; // bind, first|last frag, little-endian
+        putShort(p, 8, 72);
+        putInt(p, 12, 1); // call id
+        putShort(p, 16, 4280); // max xmit
+        putShort(p, 18, 4280); // max recv
+        p[24] = 1; // one context item
+        p[30] = 1; // one transfer syntax
+        System.arraycopy(SRVS_UUID, 0, p, 32, 16);
+        putInt(p, 48, 3); // srvsvc 3.0
+        System.arraycopy(NDR_UUID, 0, p, 52, 16);
+        putInt(p, 68, 2); // NDR 2.0
+        return p;
+    }
+
+    private static byte[] dceRequest(int callId, int opnum, byte[] stub) {
+        byte[] p = new byte[24 + stub.length];
+        p[0] = 5; p[1] = 0; p[2] = 0; p[3] = 3; p[4] = 0x10; // request
+        putShort(p, 8, p.length);
+        putInt(p, 12, callId);
+        putInt(p, 16, stub.length); // alloc hint
+        putShort(p, 22, opnum);
+        System.arraycopy(stub, 0, p, 24, stub.length);
+        return p;
+    }
+
+    // NDR stub for NetrShareEnum(ServerName, Level=1), matching impacket's wire layout.
+    static byte[] shareEnumStub(String serverName) {
+        byte[] chars = SmbCrypto.utf16(serverName == null ? "" : serverName);
+        int padded = (chars.length + 3) & ~3;
+        byte[] out = new byte[16 + padded + 36];
+        putInt(out, 0, 1); // ServerName referent
+        putInt(out, 4, chars.length / 2); // MaxCount
+        putInt(out, 8, 0); // Offset
+        putInt(out, 12, chars.length / 2); // ActualCount
+        System.arraycopy(chars, 0, out, 16, chars.length);
+        int p = 16 + padded;
+        putInt(out, p, 1); // InfoStruct.Level
+        putInt(out, p + 4, 1); // union tag
+        putInt(out, p + 8, 1); // container referent
+        putInt(out, p + 12, 0); // EntriesRead
+        putInt(out, p + 16, 1); // array referent
+        putInt(out, p + 20, 0); // array MaxCount
+        putInt(out, p + 24, 0xffffffff); // PreferedMaximumLength
+        putInt(out, p + 28, 1); // ResumeHandle referent
+        putInt(out, p + 32, 0); // ResumeHandle value
+        return out;
+    }
+
+    static void checkBindAck(byte[] pdu) throws IOException {
+        if (pdu.length < 16 || pdu[0] != 5) throw new IOException("SMB 服务器响应异常");
+        int ptype = pdu[2] & 0xff;
+        if (ptype == 13) throw new IOException("服务器拒绝枚举共享");
+        if (ptype == 3) throw dceFault(pdu);
+        if (ptype != 12 || pdu.length < 44) throw new IOException("SMB 服务器响应异常");
+        int off = (26 + getShort(pdu, 24) + 3) & ~3;
+        if (off + 6 > pdu.length || (pdu[off] & 0xff) < 1) throw new IOException("服务器不支持枚举共享");
+        if (getShort(pdu, off + 4) != 0) throw new IOException("服务器不支持枚举共享");
+    }
+
+    private static IOException dceFault(byte[] pdu) {
+        if (pdu.length >= 28) {
+            int status = getInt(pdu, 24);
+            if (status == 5 || status == 0xC0000022) return new IOException("没有权限枚举共享");
+        }
+        return new IOException("服务器拒绝枚举共享");
+    }
+
+    // Parses a complete NetrShareEnumResponse stub (Level 1): fixed struct + LPWSTR referents.
+    static List<Share> parseShares(byte[] stub) throws IOException {
+        if (stub.length < 24) throw new IOException("SMB 服务器响应异常");
+        if (getInt(stub, 0) != 1 || getInt(stub, 4) != 1) throw new IOException("无法解析共享列表");
+        int entriesRead = getInt(stub, 12);
+        int maxCount = getInt(stub, 20);
+        if (entriesRead < 0 || maxCount < 0 || maxCount > 4096) throw new IOException("SMB 服务器响应异常");
+        int p = 24 + maxCount * 12;
+        if (p > stub.length) throw new IOException("SMB 服务器响应异常");
+        int count = Math.min(entriesRead, maxCount);
+        Cursor cur = new Cursor();
+        cur.p = p;
+        List<Share> out = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            int base = 24 + i * 12;
+            int nameRef = getInt(stub, base);
+            int type = getInt(stub, base + 4);
+            int remarkRef = getInt(stub, base + 8);
+            String name = nameRef == 0 ? "" : readLpwstr(stub, cur);
+            String remark = remarkRef == 0 ? "" : readLpwstr(stub, cur);
+            if (!name.isEmpty()) out.add(new Share(name, type, remark));
+        }
+        return out;
+    }
+
+    private static final class Cursor { int p; }
+
+    private static String readLpwstr(byte[] b, Cursor c) throws IOException {
+        int p = c.p;
+        if (p + 12 > b.length) throw new IOException("SMB 服务器响应异常");
+        int actual = getInt(b, p + 8);
+        long bytes = (long) actual * 2;
+        if (actual < 0 || p + 12 + bytes > b.length) throw new IOException("SMB 服务器响应异常");
+        String s = new String(b, p + 12, (int) bytes, StandardCharsets.UTF_16LE);
+        int z = s.indexOf('\0');
+        if (z >= 0) s = s.substring(0, z);
+        c.p = (int) ((p + 12 + bytes + 3) & ~3L);
+        return s;
     }
 
     // ---- high-level operations ----

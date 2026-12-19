@@ -70,6 +70,10 @@
         case 'serversList': return servers.slice();
         case 'localInfo': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
         case 'localRequestAccess': return { granted: true, root: '/storage/emulated/0', total: 137438953472, free: 50163884032 };
+        case 'lanScan': return [
+          { host: '192.168.1.10', name: 'NAS', shares: [{ name: 'media', remark: '家庭影音' }, { name: 'backup', remark: '' }] },
+          { host: '192.168.1.20', name: 'DESKTOP-PC', shares: [] },
+        ];
         case 'serverTest':
           if (/fail|bad/i.test(params.baseUrl || '')) throw new Error(params.type === 'smb' ? '无法连接局域网共享：连接被拒绝' : '无法连接 WebDAV 服务器：连接被拒绝');
           if (params.username === 'bad' || params.password === 'wrong') throw new Error((params.type === 'smb' ? 'SMB ' : 'WebDAV ') + '账号或密码错误，请检查凭据');

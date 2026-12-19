@@ -698,6 +698,28 @@ public final class MainActivity extends Activity {
                     reply(rid, CredentialStore.json("ok", true));
                     break;
                 }
+                case "lanScan": {
+                    String user = msg.optString("username", "");
+                    String pass = msg.optString("password", "");
+                    if (!msg.has("password")) {
+                        CredentialStore.Server ex = existing(msg);
+                        if (ex != null && isSmb(ex)) {
+                            if (user.isEmpty()) user = ex.username;
+                            pass = ex.password;
+                        }
+                    }
+                    List<LanScanner.Device> found = LanScanner.scan(user, pass);
+                    JSONArray arr = new JSONArray();
+                    for (LanScanner.Device d : found) {
+                        JSONArray shares = new JSONArray();
+                        for (SmbClient.Share sh : d.shares) {
+                            shares.put(CredentialStore.json("name", sh.name, "remark", sh.remark));
+                        }
+                        arr.put(CredentialStore.json("host", d.host, "name", d.name, "shares", shares));
+                    }
+                    reply(rid, arr);
+                    break;
+                }
                 case "serverSave": {
                     CredentialStore.Server s = CredentialStore.parseInput(msg, existing(msg));
                     store.save(s);

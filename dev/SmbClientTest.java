@@ -87,6 +87,28 @@ public final class SmbClientTest {
         check(hex(parsed.serverChallenge).equals("0123456789abcdef"), "type2 challenge");
         check(parsed.timestamp == 133000000000000000L, "type2 timestamp");
         check(parsed.targetInfo.length == av.length, "type2 target info");
+        check(parsed.serverName.isEmpty(), "type2 no server name");
+
+        // Type 2 server name from AV pairs (NbComputerName preferred over DNS name)
+        byte[] dnsRaw = "nas.example.lan".getBytes(StandardCharsets.UTF_16LE);
+        byte[] nbRaw = "NAS".getBytes(StandardCharsets.UTF_16LE);
+        byte[] nav = new byte[4 + dnsRaw.length + 4 + nbRaw.length + 4];
+        int np = 0;
+        nav[np] = 3; nav[np + 2] = (byte) dnsRaw.length; np += 4;
+        System.arraycopy(dnsRaw, 0, nav, np, dnsRaw.length); np += dnsRaw.length;
+        nav[np] = 1; nav[np + 2] = (byte) nbRaw.length; np += 4;
+        System.arraycopy(nbRaw, 0, nav, np, nbRaw.length); np += nbRaw.length;
+        byte[] t2n = Arrays.copyOf(t2, 56 + nav.length);
+        System.arraycopy(nav, 0, t2n, 56, nav.length);
+        t2n[40] = (byte) nav.length; t2n[44] = 56;
+        check("NAS".equals(SmbCrypto.parseType2(t2n).serverName), "type2 nb computer name");
+        // DNS-only variant (id 3 + EOL)
+        byte[] dav = new byte[4 + dnsRaw.length + 4];
+        System.arraycopy(nav, 0, dav, 0, 4 + dnsRaw.length);
+        byte[] t2d = Arrays.copyOf(t2, 56 + dav.length);
+        System.arraycopy(dav, 0, t2d, 56, dav.length);
+        t2d[40] = (byte) dav.length; t2d[44] = 56;
+        check("nas.example.lan".equals(SmbCrypto.parseType2(t2d).serverName), "type2 dns computer name");
 
         // SPNEGO / extractNtlm
         byte[] wrapped = SmbCrypto.spnegoResp(t2);
@@ -117,6 +139,38 @@ public final class SmbClientTest {
             try { SmbClient.parseUrl(b); } catch (IOException e) { threw = true; }
             check(threw, "reject bad smb url: " + b);
         }
+
+        // srvsvc NetrShareEnum request stub vs impacket-generated capture (referents normalized to 1)
+        byte[] stub = SmbClient.shareEnumStub("HOST");
+        check(stub.length == 60, "share enum stub length");
+        String ref = "3456000004000000000000000400000048004f005300540001000000010000005896000000000000ba31000000000000ffffffffbeef000000000000";
+        byte[] refBytes = unhex(ref);
+        for (int off : new int[]{0, 32, 40, 52}) { refBytes[off] = 1; refBytes[off + 1] = 0; refBytes[off + 2] = 0; refBytes[off + 3] = 0; }
+        check(hex(stub).equals(hex(refBytes)), "share enum stub layout");
+        check(SmbClient.shareEnumStub("").length == 52, "empty server name stub length");
+
+        // bind_ack acceptance from impacket capture, plus rejection cases
+        byte[] ack = unhex("05000c03100000004400000001000000b810b810341200000d005c504950455c73727673766300410100000000000000045d888aeb1cc9119fe808002b10486002000000");
+        SmbClient.checkBindAck(ack);
+        byte[] reject = ack.clone(); reject[44] = 1;
+        boolean rejected = false;
+        try { SmbClient.checkBindAck(reject); } catch (IOException e) { rejected = true; }
+        check(rejected, "bind_ack rejects context result");
+        byte[] nak = ack.clone(); nak[2] = 13;
+        rejected = false;
+        try { SmbClient.checkBindAck(nak); } catch (IOException e) { rejected = e.getMessage().contains("拒绝"); }
+        check(rejected, "bind_nak rejected");
+
+        // NetrShareEnumResponse parsing from impacket capture (4 shares, with remarks)
+        String resp = "010000000100000066c100000400000060f5000004000000c86e0000000000009fa4000015ad000000000000559e0000b292000000000000586d0000d360000000000000a918000005000000000000000500000049005000430024000000abab0100000000000000010000000000abab04000000000000000400000045004d00550000000a000000000000000a00000045006d007500200073006800610072006500000004000000000000000400000050005500420000000d000000000000000d0000005000750062006c00690063002000660069006c00650073000000abab060000000000000006000000500052004900560024000000070000000000000007000000680069006400640065006e000000bfbf04000000413200000000000000000000";
+        List<SmbClient.Share> shares = SmbClient.parseShares(unhex(resp));
+        check(shares.size() == 4, "share enum parsed count");
+        check(shares.get(0).name.equals("IPC$") && shares.get(1).name.equals("EMU") && shares.get(2).name.equals("PUB") && shares.get(3).name.equals("PRIV$"), "share enum names");
+        check(shares.get(1).remark.equals("Emu share") && shares.get(2).remark.equals("Public files") && shares.get(3).remark.equals("hidden"), "share enum remarks");
+        check(shares.get(0).type == 0 && shares.get(1).type == 0, "share enum types");
+        boolean truncated = false;
+        try { SmbClient.parseShares(Arrays.copyOf(unhex(resp), 60)); } catch (IOException e) { truncated = true; }
+        check(truncated, "share enum truncated rejected");
     }
 
     private static RemoteEntry find(List<RemoteEntry> list, String name) {
