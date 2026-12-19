@@ -101,6 +101,7 @@ public final class MainActivity extends Activity {
         settings.setUserAgentString(settings.getUserAgentString() + " GridTray/Android");
         settings.setGeolocationEnabled(false);
         settings.setSupportMultipleWindows(false);
+        settings.setMediaPlaybackRequiresUserGesture(false);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) { return true; }
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
@@ -154,7 +155,7 @@ public final class MainActivity extends Activity {
         String type = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
         Map<String, String> headers = new HashMap<>();
         headers.put("Content-Security-Policy", CSP);
-        headers.put("Cache-Control", "no-store");
+        headers.put("cache-control", "no-store");
         return new WebResourceResponse(type, "UTF-8", 200, "OK", headers, getAssets().open(file));
     }
 
@@ -177,20 +178,20 @@ public final class MainActivity extends Activity {
         String range = header(request.getRequestHeaders(), "Range");
         WebDavStore.Stream s = openRemote(server, rel, text ? null : range);
         Map<String, String> headers = new HashMap<>();
-        headers.put("Accept-Ranges", "bytes");
-        headers.put("Cache-Control", "no-store");
+        headers.put("accept-ranges", "bytes");
+        headers.put("cache-control", "no-store");
         if (text) {
             long known = parseLong(s.headers.get("content-length"), -1);
             long limit = known >= 0 && known < MAX_TEXT_BYTES ? known : MAX_TEXT_BYTES;
-            if (known >= 0) headers.put("Content-Length", String.valueOf(Math.min(known, MAX_TEXT_BYTES)));
             return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers,
                 known >= 0 && known <= MAX_TEXT_BYTES ? s.body : new LimitedInputStream(s.body, limit));
         }
         String cr = s.headers.get("content-range");
-        if (cr != null) headers.put("Content-Range", cr);
-        String cl = s.headers.get("content-length");
-        if (cl != null) headers.put("Content-Length", cl);
-        return new WebResourceResponse(mime, null, s.status, s.status == 206 ? "Partial Content" : "OK", headers, s.body);
+        if (cr != null) headers.put("content-range", cr);
+        InputStream body = s.body;
+        long rangeStart = contentRangeStart(cr), rangeEnd = contentRangeEnd(cr);
+        if (s.status == 206 && rangeStart >= 0 && rangeEnd >= 0) body = new RangePrefixStream(rangeStart, rangeEnd, body);
+        return new WebResourceResponse(mime, null, s.status, s.status == 206 ? "Partial Content" : "OK", headers, body);
     }
 
     private WebResourceResponse localRaw(WebResourceRequest request, List<String> parts) throws IOException {
@@ -203,11 +204,10 @@ public final class MainActivity extends Activity {
         boolean text = isText(mime);
         long length = f.length();
         Map<String, String> headers = new HashMap<>();
-        headers.put("Accept-Ranges", "bytes");
-        headers.put("Cache-Control", "no-store");
+        headers.put("accept-ranges", "bytes");
+        headers.put("cache-control", "no-store");
         if (text) {
             long limit = Math.min(length, MAX_TEXT_BYTES);
-            headers.put("Content-Length", String.valueOf(limit));
             InputStream in = new FileInputStream(f);
             return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers,
                 length <= MAX_TEXT_BYTES ? in : new LimitedInputStream(in, limit));
@@ -236,13 +236,14 @@ public final class MainActivity extends Activity {
             }
             status = 206;
             reason = "Partial Content";
-            headers.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
+            headers.put("content-range", "bytes " + start + "-" + end + "/" + length);
         }
         long len = length == 0 ? 0 : end - start + 1;
-        headers.put("Content-Length", String.valueOf(len));
         InputStream in = new FileInputStream(f);
         if (start > 0 && in.skip(start) != start) { in.close(); return notFound(); }
-        return new WebResourceResponse(mime, null, status, reason, headers, new LimitedInputStream(in, len));
+        InputStream body = new LimitedInputStream(in, len);
+        if (status == 206) body = new RangePrefixStream(start, end + 1, body);
+        return new WebResourceResponse(mime, null, status, reason, headers, body);
     }
 
     // Android and WebView cannot decode TIFF, so decode natively and hand the page a JPEG.
@@ -272,8 +273,7 @@ public final class MainActivity extends Activity {
 
     private static WebResourceResponse jpegResponse(byte[] out) {
         Map<String, String> headers = new HashMap<>();
-        headers.put("Content-Length", String.valueOf(out.length));
-        headers.put("Cache-Control", "no-store");
+        headers.put("cache-control", "no-store");
         return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(out));
     }
 
@@ -505,6 +505,49 @@ public final class MainActivity extends Activity {
         return buf.toByteArray();
     }
 
+    private static long contentRangeStart(String contentRange) {
+        if (contentRange == null || !contentRange.startsWith("bytes ")) return -1;
+        int dash = contentRange.indexOf('-', 6);
+        if (dash < 0) return -1;
+        return parseLong(contentRange.substring(6, dash), -1);
+    }
+
+    private static long contentRangeEnd(String contentRange) {
+        if (contentRange == null || !contentRange.startsWith("bytes ")) return -1;
+        int dash = contentRange.indexOf('-', 6);
+        int slash = dash < 0 ? -1 : contentRange.indexOf('/', dash + 1);
+        if (slash < 0) return -1;
+        long end = parseLong(contentRange.substring(dash + 1, slash), -1);
+        return end >= 0 ? end + 1 : -1;
+    }
+
+    // WebView's intercept reader skips the Range start itself before reading the body;
+    // a 206 body already starts there, so expose fake prefix bytes that only skip() consumes.
+    private static final class RangePrefixStream extends InputStream {
+        private long prefix;
+        private boolean skipped;
+        private final long totalEnd;
+        private final InputStream body;
+        RangePrefixStream(long prefix, long totalEnd, InputStream body) { this.prefix = prefix; this.totalEnd = totalEnd; this.body = body; }
+        @Override public int available() throws IOException {
+            // WebView reads available() as int32; 0 disables its range bounds check.
+            if (!skipped && totalEnd > Integer.MAX_VALUE) return 0;
+            long total = prefix + Math.max(0, body.available());
+            return total > Integer.MAX_VALUE ? 0 : (int) total;
+        }
+        @Override public long skip(long n) throws IOException {
+            if (n <= 0) return 0;
+            skipped = true;
+            if (prefix == 0) return body.skip(n);
+            long s = Math.min(n, prefix);
+            prefix -= s;
+            return s;
+        }
+        @Override public int read() throws IOException { return body.read(); }
+        @Override public int read(byte[] b, int off, int len) throws IOException { return body.read(b, off, len); }
+        @Override public void close() throws IOException { body.close(); }
+    }
+
     private static final class LimitedInputStream extends InputStream {
         private final InputStream in;
         private long remaining;
@@ -520,6 +563,10 @@ public final class MainActivity extends Activity {
             int n = in.read(b, off, (int) Math.min(len, remaining));
             if (n > 0) remaining -= n;
             return n;
+        }
+        @Override public int available() {
+            // WebView derives Content-Length from available() and appends it to any explicit header.
+            return (int) Math.min(Math.max(0, remaining), Integer.MAX_VALUE);
         }
         @Override public void close() { try { in.close(); } catch (Exception ignored) { } }
     }

@@ -39,6 +39,11 @@
     doc: svg('<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>'),
     file: svg('<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>'),
     play: svg('<path fill="currentColor" stroke="none" d="M8 5l11 7-11 7z"/>'),
+    pause: svg('<path fill="currentColor" stroke="none" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/>'),
+    volume: svg('<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9.5a3.5 3.5 0 0 1 0 5M18.5 7a7 7 0 0 1 0 10"/>'),
+    mute: svg('<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>'),
+    expand: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+    shrink: svg('<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>'),
     eye: svg('<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>'),
     eyeOff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A9.8 9.8 0 0 1 12 6c6 0 10 6 10 6a16 16 0 0 1-3.3 3.9"/><path d="M6.5 8.5A16 16 0 0 0 2 12s4 6 10 6a9.7 9.7 0 0 0 4.2-.9"/>'),
     spinner: svg('<path d="M12 3a9 9 0 1 0 9 9" stroke-width="2.2"/>'),
@@ -559,7 +564,21 @@
     } else if (pv.kind === 'image') {
       body = `<div class="pv-stage"><img id="pv-img" src="${url}" alt="${esc(e.name)}"></div>${pv.loading ? `<div class="pv-loading">${ICON.spinner}</div>` : ''}`;
     } else if (pv.kind === 'video') {
-      body = `<div class="pv-stage"><video id="pv-media" controls playsinline preload="metadata" src="${url}"></video></div>`;
+      body = `<div class="pv-stage pv-stage-video"><div class="pv-player show loading" id="pv-player">
+        <video id="pv-media" playsinline webkit-playsinline preload="metadata" src="${url}"></video>
+        <div class="pv-vload">${ICON.spinner}</div>
+        <div class="pv-ctrl">
+          <button class="pv-center" data-pv="play" aria-label="播放">${ICON.play}</button>
+          <div class="pv-bottom">
+            <input class="pv-seek" id="pv-seek" type="range" min="0" max="1000" step="1" value="0" aria-label="播放进度">
+            <div class="pv-row">
+              <span class="pv-time"><span id="pv-cur">0:00</span> / <span id="pv-dur">0:00</span></span>
+              <button class="pv-btn" data-pv="mute" aria-label="静音">${ICON.volume}</button>
+              <button class="pv-btn" data-pv="fs" aria-label="全屏">${ICON.expand}</button>
+            </div>
+          </div>
+        </div>
+      </div></div>`;
     } else if (pv.kind === 'audio') {
       body = `<div class="pv-stage"><div class="pv-audio"><div class="pv-cover">${ICON.audio}</div><audio id="pv-media" controls preload="metadata" src="${url}"></audio></div></div>`;
     } else if (pv.kind === 'text') {
@@ -576,7 +595,7 @@
         ${local ? '' : `<button class="icon-btn" data-action="preview-download" aria-label="下载">${ICON.download}</button>`}
       </header>
       <div id="transfer-root">${transferHtml()}</div>
-      <div class="pv-body">${body}</div>
+      <div class="pv-body${pv.kind === 'video' && !pv.error ? ' pv-vbody' : ''}">${body}</div>
     </div>`;
   }
 
@@ -692,6 +711,17 @@
   }
 
   function render() {
+    const pvNow = state.preview;
+    if (pvNow && pvNow.kind === 'video') {
+      const v = document.getElementById('pv-media');
+      if (v) {
+        pvNow.pos = v.currentTime;
+        pvNow.wasPlaying = !v.paused && !v.ended;
+        pvNow.muted = v.muted;
+        const pl = document.getElementById('pv-player');
+        pvNow.fs = !!(pl && pl.classList.contains('pv-fs'));
+      }
+    }
     let html = '';
     if (state.preview) html = renderPreview();
     else if (state.picker) html = renderPicker();
@@ -818,10 +848,111 @@
           if (token !== previewToken || !state.preview) return;
           pv.fetching = false; pv.loading = false; pv.error = '无法读取文本：' + (err.message || '网络错误'); render();
         });
-    } else if (pv.kind === 'video' || pv.kind === 'audio') {
+    } else if (pv.kind === 'video') {
+      bindVideo(pv);
+    } else if (pv.kind === 'audio') {
       const m = document.getElementById('pv-media');
       if (m) m.onerror = () => { pv.error = '无法播放（格式不受支持或连接不支持分段读取）'; render(); };
     }
+  }
+
+  function bindVideo(pv) {
+    const m = document.getElementById('pv-media'), player = document.getElementById('pv-player');
+    if (!m || !player) return;
+    const playBtn = player.querySelector('[data-pv="play"]');
+    const muteBtn = player.querySelector('[data-pv="mute"]');
+    const fsBtn = player.querySelector('[data-pv="fs"]');
+    const seek = document.getElementById('pv-seek');
+    const cur = document.getElementById('pv-cur');
+    const dur = document.getElementById('pv-dur');
+    let hideTimer = null, scrubbing = false;
+    const fmtT = t => {
+      t = Math.max(0, Math.floor(t || 0));
+      const h = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60;
+      return (h ? h + ':' + String(mm).padStart(2, '0') : mm) + ':' + String(ss).padStart(2, '0');
+    };
+    const showCtrl = () => {
+      player.classList.add('show');
+      clearTimeout(hideTimer);
+      if (!m.paused && !m.ended && !scrubbing) hideTimer = setTimeout(() => player.classList.remove('show'), 2800);
+    };
+    const syncPlay = () => {
+      playBtn.innerHTML = m.paused ? ICON.play : ICON.pause;
+      playBtn.setAttribute('aria-label', m.paused ? '播放' : '暂停');
+    };
+    const syncTime = () => {
+      if (scrubbing) return;
+      if (m.duration) seek.value = Math.round(m.currentTime / m.duration * 1000);
+      cur.textContent = fmtT(m.currentTime);
+    };
+    const syncMute = () => { muteBtn.innerHTML = m.muted ? ICON.mute : ICON.volume; muteBtn.setAttribute('aria-label', m.muted ? '取消静音' : '静音'); };
+    const setFs = on => {
+      player.classList.toggle('pv-fs', on);
+      fsBtn.innerHTML = on ? ICON.shrink : ICON.expand;
+      fsBtn.setAttribute('aria-label', on ? '退出全屏' : '全屏');
+      showCtrl();
+    };
+    const togglePlay = () => {
+      if (m.paused || m.ended) {
+        if (m.ended) m.currentTime = 0;
+        const p = m.play();
+        if (p && p.catch) p.catch(() => { });
+      } else m.pause();
+    };
+    const applySeek = () => {
+      scrubbing = false;
+      if (m.duration) m.currentTime = m.duration * seek.value / 1000;
+      showCtrl();
+    };
+    m.muted = !!pv.muted;
+    syncMute();
+    syncTime();
+    if (pv.fs) setFs(true);
+    const restore = () => {
+      dur.textContent = fmtT(m.duration);
+      if (pv.pos > 0) { try { m.currentTime = pv.pos; } catch (e) { } }
+      if (pv.wasPlaying) { const p = m.play(); if (p && p.catch) p.catch(() => { }); }
+    };
+    if (m.readyState >= 1) restore(); else m.addEventListener('loadedmetadata', restore, { once: true });
+    m.addEventListener('durationchange', () => { dur.textContent = fmtT(m.duration); });
+    m.addEventListener('timeupdate', syncTime);
+    m.addEventListener('play', () => { syncPlay(); showCtrl(); });
+    m.addEventListener('pause', () => { syncPlay(); showCtrl(); });
+    m.addEventListener('ended', () => { syncPlay(); showCtrl(); });
+    m.addEventListener('loadeddata', () => player.classList.remove('loading'));
+    m.addEventListener('canplay', () => player.classList.remove('loading'));
+    m.addEventListener('playing', () => { player.classList.remove('loading'); syncPlay(); });
+    m.addEventListener('waiting', () => player.classList.add('loading'));
+    m.addEventListener('seeking', () => player.classList.add('loading'));
+    m.addEventListener('seeked', () => player.classList.remove('loading'));
+    m.addEventListener('error', () => {
+      if (state.preview !== pv) return;
+      pv.error = m.error && m.error.code === 4 ? '无法播放（格式不受支持）' : '无法播放（网络错误或文件无法读取）';
+      render();
+    });
+    player.addEventListener('click', e => {
+      const b = e.target.closest('[data-pv]');
+      if (b) {
+        if (b.dataset.pv === 'play') togglePlay();
+        else if (b.dataset.pv === 'mute') { m.muted = !m.muted; syncMute(); showCtrl(); }
+        else if (b.dataset.pv === 'fs') setFs(!player.classList.contains('pv-fs'));
+        return;
+      }
+      if (e.target.closest('.pv-bottom')) return;
+      if (m.paused || m.ended) showCtrl();
+      else if (player.classList.contains('show')) { clearTimeout(hideTimer); player.classList.remove('show'); }
+      else showCtrl();
+    });
+    const scrub = () => { scrubbing = true; clearTimeout(hideTimer); };
+    seek.addEventListener('pointerdown', scrub);
+    seek.addEventListener('touchstart', scrub, { passive: true });
+    seek.addEventListener('input', () => { cur.textContent = fmtT((m.duration || 0) * seek.value / 1000); });
+    seek.addEventListener('change', applySeek);
+    const endScrub = () => { if (!scrubbing) return; scrubbing = false; showCtrl(); };
+    seek.addEventListener('pointerup', endScrub);
+    seek.addEventListener('pointercancel', endScrub);
+    seek.addEventListener('touchend', endScrub);
+    seek.addEventListener('touchcancel', endScrub);
   }
 
   // ---- navigation & data ----
@@ -965,7 +1096,16 @@
   }
 
   function goBack() {
-    if (state.preview) { state.preview = null; previewToken++; render(); return true; }
+    if (state.preview) {
+      const pl = document.getElementById('pv-player');
+      if (pl && pl.classList.contains('pv-fs')) {
+        pl.classList.remove('pv-fs');
+        const b = pl.querySelector('[data-pv="fs"]');
+        if (b) { b.innerHTML = ICON.expand; b.setAttribute('aria-label', '全屏'); }
+        return true;
+      }
+      state.preview = null; previewToken++; render(); return true;
+    }
     if (state.picker) { closePicker(true); return true; }
     if (state.dialog) { if (!state.dialog.busy) { state.dialog = null; render(); } return true; }
     if (state.sheet) { state.sheet = null; render(); return true; }
@@ -1275,7 +1415,15 @@
         if (!pv || !state.server) break;
         const on = !favOf(state.server.id, pv.entry.path);
         setFav(state.server.id, pv.entry, on);
-        saveLib(); render(); toast(on ? '已收藏' : '已取消收藏');
+        saveLib();
+        const btn = app.querySelector('[data-action="preview-fav"]');
+        if (btn) {
+          btn.classList.toggle('on', on);
+          btn.setAttribute('aria-pressed', String(on));
+          btn.setAttribute('aria-label', on ? '取消收藏' : '收藏');
+          btn.innerHTML = on ? ICON.starFill : ICON.star;
+        }
+        toast(on ? '已收藏' : '已取消收藏');
         break;
       }
       case 'preview-tag': {

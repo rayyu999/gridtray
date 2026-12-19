@@ -827,6 +827,10 @@ final class SmbClient implements Closeable {
             return n;
         }
 
+        @Override public int available() {
+            return (int) Math.min(Integer.MAX_VALUE, (buf.length - pos) + Math.max(0, remaining));
+        }
+
         @Override public void close() {
             if (bodyClosed) return;
             bodyClosed = true;

@@ -379,6 +379,9 @@ final class WebDavStore {
             if (n > 0) remaining -= n;
             return n;
         }
+        @Override public int available() {
+            return (int) Math.min(remaining, Integer.MAX_VALUE);
+        }
         @Override public void close() throws IOException {
             try { in.close(); } finally { try { socket.close(); } catch (Exception ignored) { } }
         }
